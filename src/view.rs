@@ -307,10 +307,11 @@ fn pill(
     cx: &mut Context<LauncherView>,
     label: &'static str,
     icon: &'static str,
-    prefix: &'static str,
+    target: Mode,
+    active: bool,
 ) -> AnyElement {
     div()
-        .id(SharedString::from(prefix))
+        .id(SharedString::from(label))
         .h(px(22.0))
         .px(px(10.0))
         .rounded_full()
@@ -318,14 +319,23 @@ fn pill(
         .items_center()
         .gap(px(5.0))
         .cursor_pointer()
-        .bg(Hsla { a: 0.06, ..hsla(0.0, 0.0, 1.0, 1.0) })
+        .bg(if active {
+            Hsla { a: 0.16, ..hsla(0.0, 0.0, 1.0, 1.0) }
+        } else {
+            Hsla { a: 0.06, ..hsla(0.0, 0.0, 1.0, 1.0) }
+        })
         .border_1()
         .border_color(Hsla { a: 0.08, ..hsla(0.0, 0.0, 1.0, 1.0) })
         .on_mouse_down(
             gpui_kit::MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
+                this.mode = if this.mode == target {
+                    Mode::Normal
+                } else {
+                    target
+                };
                 this.input
-                    .update(cx, |state, cx| state.set_value(prefix, window, cx));
+                    .update(cx, |state, cx| state.set_value("", window, cx));
                 this.rebuild(window, cx);
                 let focus = this.input.read(cx).focus_handle(cx);
                 focus.focus(window, cx);
@@ -571,6 +581,16 @@ fn normalize_raster(bytes: &[u8]) -> Option<Vec<u8>> {
     encode_png(canvas)
 }
 
+/// Panel mode. The Emoji/Clipboard pills switch modes without
+/// writing anything into the search box; typing filters within
+/// the mode, and Esc leaves the mode before closing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    Emoji,
+    Clipboard,
+}
+
 pub struct LauncherView {
     input: Entity<InputState>,
     _input_sub: Subscription,
@@ -583,6 +603,7 @@ pub struct LauncherView {
     max_sections: usize,
     selected: usize,
     hovered: Option<usize>,
+    mode: Mode,
     /// True once the compositor has activated this window at
     /// least once; guards against closing on a transient
     /// inactive report during spawn.
@@ -656,6 +677,7 @@ impl LauncherView {
             closing: false,
             selected: 0,
             hovered: None,
+            mode: Mode::Normal,
             index,
             shared_index,
             slot,
@@ -691,7 +713,8 @@ impl LauncherView {
                 let latest = shared.lock().map(|g| g.clone()).unwrap_or_default();
                 let changed = this
                     .update_in(cx, |this, window, cx| {
-                        let empty = this.input.read(cx).value().trim().is_empty();
+                        let empty = this.input.read(cx).value().trim().is_empty()
+                            && this.mode == Mode::Normal;
                         if empty {
                             let want_h = desired_height(true, 0, 0);
                             let tall = (window.viewport_size().height - px(want_h)).abs()
@@ -730,7 +753,11 @@ impl LauncherView {
 
     fn rebuild(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let q = self.input.read(cx).value().to_string();
-        self.hits = build_hits(&q, &self.index);
+        self.hits = match self.mode {
+            Mode::Normal => build_hits(&q, &self.index),
+            Mode::Emoji => crate::providers::emoji_search(&q, 96),
+            Mode::Clipboard => crate::providers::clip_search(&q),
+        };
         self.max_sections = Self::stable_max_sections(&self.hits);
         self.selected = 0;
         self.hovered = None;
@@ -741,7 +768,8 @@ impl LauncherView {
     /// Pure emoji mode (the `emoji …` prefix): every hit is an
     /// emoji, so the panel renders a glyph grid, no titles.
     fn emoji_grid_mode(&self) -> bool {
-        !self.hits.is_empty() && self.hits.iter().all(|h| h.kind == "emoji")
+        self.mode == Mode::Emoji
+            || (!self.hits.is_empty() && self.hits.iter().all(|h| h.kind == "emoji"))
     }
 
     /// First rendered hit index for the current selection.
@@ -762,7 +790,7 @@ impl LauncherView {
     /// navigating and no slice can overflow the panel.
     fn layout_metrics(&self, cx: &Context<Self>) -> (f32, f32) {
         let q = self.input.read(cx).value().to_string();
-        if q.trim().is_empty() {
+        if q.trim().is_empty() && self.mode == Mode::Normal {
             return (HEADER_H, 0.0);
         }
         if self.emoji_grid_mode() {
@@ -850,6 +878,7 @@ impl LauncherView {
     pub(crate) fn reset_for_reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.closed = false;
         self.closing = false;
+        self.mode = Mode::Normal;
         if window.is_window_active() {
             self.seen_active = true;
         }
@@ -949,6 +978,8 @@ impl Render for LauncherView {
         let indexing = self.index.apps.is_empty() && self.index.files.is_empty();
         let empty_text = if indexing && query.is_empty() {
             "Indexing your apps and files…".to_string()
+        } else if self.mode == Mode::Clipboard && query.trim().is_empty() {
+            "Nothing copied yet — copy text or an image first".to_string()
         } else if query.is_empty() {
             "Type to search apps, files, actions and the web".to_string()
         } else {
@@ -1152,7 +1183,7 @@ impl Render for LauncherView {
             rows = rows.child(row);
         }
 
-        let compact = query.trim().is_empty();
+        let compact = query.trim().is_empty() && self.mode == Mode::Normal;
 
         let header = h_flex()
             .h(px(HEADER_H))
@@ -1226,8 +1257,20 @@ impl Render for LauncherView {
                         .items_center()
                         .px(px(16.0))
                         .gap(px(8.0))
-                        .child(pill(cx, "Clipboard", "icons/huge/clipboard.svg", "clip "))
-                        .child(pill(cx, "Emoji", "icons/huge/smile.svg", "emoji ")),
+                        .child(pill(
+                            cx,
+                            "Clipboard",
+                            "icons/huge/clipboard.svg",
+                            Mode::Clipboard,
+                            self.mode == Mode::Clipboard,
+                        ))
+                        .child(pill(
+                            cx,
+                            "Emoji",
+                            "icons/huge/smile.svg",
+                            Mode::Emoji,
+                            self.mode == Mode::Emoji,
+                        )),
                 );
         }
 
@@ -1270,7 +1313,17 @@ impl Render for LauncherView {
             .key_context("Keybeam")
             .size_full()
             .on_action(cx.listener(|this, _: &CloseLauncher, window, cx| {
-                this.close(window, cx);
+                if this.mode != Mode::Normal {
+                    // First Esc leaves the pill mode (clears the
+                    // filter); a second Esc closes the panel.
+                    this.mode = Mode::Normal;
+                    this.input
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    this.rebuild(window, cx);
+                    cx.notify();
+                } else {
+                    this.close(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SelectUp, _, cx| {
                 this.move_selection(-1, cx);

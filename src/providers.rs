@@ -891,22 +891,6 @@ fn emoji_entries() -> &'static [EmojiEntry] {
     })
 }
 
-/// Popular first page for a bare `emoji ` prefix (pill click).
-const EMOJI_POPULAR: &[&str] = &[
-    "face with tears of joy",
-    "smiling face with heart-eyes",
-    "grinning face",
-    "beating heart",
-    "thumbs up",
-    "fire",
-    "party popper",
-    "smiling face with sunglasses",
-    "red heart",
-    "thinking face",
-    "clapping hands sign",
-    "folded hands",
-];
-
 fn emoji_hit(e: &EmojiEntry, ranges: Vec<(usize, usize)>) -> Hit {
     let mut hit = Hit::new(
         e.name.to_string(),
@@ -926,16 +910,9 @@ pub fn emoji_search(query: &str, limit: usize) -> Vec<Hit> {
     let entries = emoji_entries();
     let q = query.trim().to_lowercase();
     if q.is_empty() {
-        let mut out = Vec::new();
-        for name in EMOJI_POPULAR {
-            if let Some(e) = entries.iter().find(|e| e.name == *name) {
-                out.push(emoji_hit(e, Vec::new()));
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-        return out;
+        // Bare emoji mode browses the full collection in
+        // dataset order; the grid windows 48 at a time.
+        return entries.iter().map(|e| emoji_hit(e, Vec::new())).collect();
     }
     let tokens: Vec<&str> = q.split_whitespace().collect();
     let mut scored: Vec<(i32, bool, &EmojiEntry, Vec<(usize, usize)>)> = Vec::new();
@@ -1877,9 +1854,10 @@ mod tests {
         let hits = build_hits("emoji face", &Index::default());
         assert!(hits.len() > 8, "grid page needs more than a list page");
         assert!(hits.iter().all(|h| h.kind == "emoji"));
-        // Bare prefix shows the popular page without error.
+        // Bare prefix browses the full collection (the grid
+        // windows it), not a small popular page.
         let bare = build_hits("emoji ", &Index::default());
-        assert!(!bare.is_empty());
+        assert!(bare.len() > 3000, "full collection, got {}", bare.len());
         assert!(bare.iter().all(|h| h.kind == "emoji"));
     }
 
