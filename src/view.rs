@@ -160,10 +160,19 @@ fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
         .into_any_element()
 }
 
-/// Icons are pre-rasterised into a square 96x96 PNG canvas with
-/// the source aspect preserved (centred, transparent padding).
+/// Icons are pre-rasterised into a square PNG canvas with the
+/// source aspect preserved (centred, transparent padding).
 /// Handing GPUI the raw SVG/PNG lets its image sizing stretch
 /// non-square sources into the tile box, which warped logos.
+///
+/// Canvas size is display-matched: the tile draws the icon at
+/// 28px, and GPUI samples images with bilinear filtering and
+/// no mipmaps, so a large source texture minified 96->28 in
+/// the shader aliases badly. Rasterising at 56px (2x supersample)
+/// keeps the GPU minification at 2x. Raster sources smaller
+/// than the canvas are never upscaled (that only added a blur
+/// pass before the downscale); their canvas is their native
+/// longest side instead.
 pub(crate) fn decode_icon(path: &PathBuf) -> Option<Arc<Image>> {
     let bytes = std::fs::read(path).ok()?;
     let head: String = bytes.iter().take(64).map(|b| *b as char).collect();
@@ -175,7 +184,9 @@ pub(crate) fn decode_icon(path: &PathBuf) -> Option<Arc<Image>> {
     Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
 }
 
-const ICON_CANVAS: u32 = 96;
+/// Raster canvas for icons drawn at 28px in the tile: 2x
+/// supersample so the GPU only minifies 2x (it has no mipmaps).
+const ICON_CANVAS: u32 = 56;
 
 fn encode_png(buf: image::RgbaImage) -> Option<Vec<u8>> {
     let mut out = Vec::new();
@@ -207,6 +218,21 @@ fn normalize_raster(bytes: &[u8]) -> Option<Vec<u8>> {
     let (sw, sh) = (img.width(), img.height());
     if sw == 0 || sh == 0 {
         return None;
+    }
+    // Never upscale a raster source: Lanczos-upscaling a small
+    // theme PNG to the canvas and letting the GPU shrink it
+    // again double-filters it into blur. Small sources keep
+    // their native pixels on a native-sized square canvas.
+    let longest = sw.max(sh);
+    if longest <= ICON_CANVAS {
+        let mut canvas = image::RgbaImage::new(longest, longest);
+        image::imageops::overlay(
+            &mut canvas,
+            &img,
+            ((longest - sw) / 2) as i64,
+            ((longest - sh) / 2) as i64,
+        );
+        return encode_png(canvas);
     }
     let scale = (ICON_CANVAS as f32 / sw as f32).min(ICON_CANVAS as f32 / sh as f32);
     let w = ((sw as f32 * scale).round() as u32).max(1);
@@ -621,5 +647,47 @@ impl Render for LauncherView {
                 this.move_selection(1, window, cx);
             }))
             .child(panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_png, normalize_raster, rasterize_svg, ICON_CANVAS};
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255]));
+        encode_png(img).expect("png encodes")
+    }
+
+    fn canvas_size(bytes: &[u8]) -> (u32, u32) {
+        let img = image::load_from_memory(bytes).expect("canvas png decodes");
+        (img.width(), img.height())
+    }
+
+    #[test]
+    fn raster_below_canvas_keeps_native_size() {
+        // 24px theme icons must not be upscaled to the 56px
+        // canvas (the old 96px upscale double-filtered them).
+        let out = normalize_raster(&png_bytes(24, 24)).expect("normalizes");
+        assert_eq!(canvas_size(&out), (24, 24));
+        // Non-square small source: square canvas at native
+        // longest side, aspect preserved by padding.
+        let out = normalize_raster(&png_bytes(48, 24)).expect("normalizes");
+        assert_eq!(canvas_size(&out), (48, 48));
+    }
+
+    #[test]
+    fn raster_above_canvas_downscales_to_canvas() {
+        let out = normalize_raster(&png_bytes(256, 256)).expect("normalizes");
+        assert_eq!(canvas_size(&out), (ICON_CANVAS, ICON_CANVAS));
+        let out = normalize_raster(&png_bytes(512, 128)).expect("normalizes");
+        assert_eq!(canvas_size(&out), (ICON_CANVAS, ICON_CANVAS));
+    }
+
+    #[test]
+    fn svg_rasterises_at_canvas_size() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="red"/></svg>"#;
+        let out = rasterize_svg(svg).expect("svg rasterises");
+        assert_eq!(canvas_size(&out), (ICON_CANVAS, ICON_CANVAS));
     }
 }
