@@ -493,6 +493,7 @@ fn exec_basename(exec: &str) -> String {
 }
 
 /// Backwards-compatible score-only wrapper over [`match_score`].
+#[allow(dead_code)] // kept as the strict oracle the tiered matcher is tested against
 pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
     match_score(query, text).map(|(s, _)| s)
 }
@@ -762,12 +763,16 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
     ] {
         if let Some(rest) = q.strip_prefix(prefix) {
             if !rest.is_empty() {
-                hits.push(Hit::new(
+                let mut hit = Hit::new(
                     format!("Search {label} for “{rest}”"),
                     base.to_string(),
                     "web",
                     Act::OpenUrl(format!("{base}{}", url_encode(rest))),
-                ));
+                );
+                if let Some((_, ranges)) = match_score(rest, &hit.title) {
+                    hit.title_matches = ranges;
+                }
+                hits.push(hit);
             }
             return hits;
         }
@@ -881,7 +886,7 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
         hits.push(c);
     }
     hits.extend(sys_hits);
-    hits.push(Hit::new(
+    let mut web_hit = Hit::new(
         format!("Search the web for “{q}”"),
         "Google — opens in your default browser".into(),
         "web",
@@ -889,7 +894,11 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
             "https://www.google.com/search?q={}",
             url_encode(q)
         )),
-    ));
+    );
+    if let Some((_, ranges)) = match_score(q, &web_hit.title) {
+        web_hit.title_matches = ranges;
+    }
+    hits.push(web_hit);
     hits
 }
 
@@ -1292,4 +1301,13 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].kind, "web");
     }
+
+    #[test]
+    fn toggle_action_cases() {
+        use crate::{toggle_action, ToggleAction};
+        assert_eq!(toggle_action(Some(true)), ToggleAction::Close);
+        assert_eq!(toggle_action(Some(false)), ToggleAction::Focus);
+        assert_eq!(toggle_action(None), ToggleAction::Create);
+    }
+
 }

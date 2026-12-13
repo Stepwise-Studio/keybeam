@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! keybeam — a Keybeam/Raycast-style launcher for Ubuntu.
 //! Rust + GPUI (gpui-kit 0.13).
 //!
@@ -116,6 +118,26 @@ fn toggle_client() {
     eprintln!("keybeam: failed to start daemon");
 }
 
+/// What a toggle press should do with the window slot:
+/// an active window closes, a present-but-inactive window is
+/// focused (one press, not two), and anything else — no window,
+/// or a stale handle whose `is_active` could not be read —
+/// opens a fresh window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToggleAction {
+    Close,
+    Focus,
+    Create,
+}
+
+pub(crate) fn toggle_action(window_active: Option<bool>) -> ToggleAction {
+    match window_active {
+        Some(true) => ToggleAction::Close,
+        Some(false) => ToggleAction::Focus,
+        None => ToggleAction::Create,
+    }
+}
+
 async fn toggle_window(
     cx: &mut AsyncApp,
     slot: &Arc<Mutex<Option<AnyWindowHandle>>>,
@@ -123,19 +145,62 @@ async fn toggle_window(
 ) {
     let existing = slot.lock().ok().and_then(|g| *g);
     if let Some(handle) = existing {
-        let closed = cx.update(|cx| {
-            handle
-                .update(cx, |_, window, _| window.remove_window())
-                .is_ok()
+        let action = cx.update(|cx| {
+            // gpui-kit wraps the root view in its own Root type, so
+            // `handle.downcast::<LauncherView>()` always fails (the
+            // handle's state type is that Root). Read activation
+            // through the any-handle instead. For the focus path,
+            // downcast to Root first and then to LauncherView.
+            let active = handle
+                .update(cx, |_, window, _| window.is_window_active())
+                .ok();
+            match toggle_action(active) {
+                ToggleAction::Close => {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    ToggleAction::Close
+                }
+                ToggleAction::Focus => {
+                    // The window's state type is gpui-kit's Root, not
+                    // LauncherView, so downcast via Root and then to
+                    // the inner LauncherView entity.
+                    match handle.downcast::<gpui_kit::base::Root>() {
+                        Some(root_handle) => {
+                            match root_handle.update(cx, |root, window, cx| {
+                                if let Ok(entity) =
+                                    root.view().clone().downcast::<LauncherView>()
+                                {
+                                    let _ = entity.update(cx, |view, cx| {
+                                        view.reset_for_reopen(window, cx)
+                                    });
+                                }
+                                window.activate_window();
+                            }) {
+                                Ok(()) => ToggleAction::Focus,
+                                Err(_) => ToggleAction::Create,
+                            }
+                        }
+                        None => ToggleAction::Create,
+                    }
+                }
+                ToggleAction::Create => ToggleAction::Create,
+            }
         });
-        if let Ok(mut g) = slot.lock() {
-            *g = None;
+        match action {
+            ToggleAction::Close => {
+                if let Ok(mut g) = slot.lock() {
+                    *g = None;
+                }
+                return;
+            }
+            ToggleAction::Focus => return,
+            ToggleAction::Create => {
+                // Stale handle from a window closed by the window
+                // manager: clear both slots and open a fresh one below.
+                if let Ok(mut g) = slot.lock() {
+                    *g = None;
+                }
+            }
         }
-        if closed {
-            return;
-        }
-        // Stale handle from a window closed by the window manager:
-        // fall through and open a fresh one.
     }
 
     let shared = shared_index.clone();

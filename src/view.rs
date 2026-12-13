@@ -68,6 +68,63 @@ pub(crate) fn desired_height(query_empty: bool, visible_rows: usize, sections: u
     panel_height(query_empty, visible_rows, sections) + 2.0 * WINDOW_INSET
 }
 
+/// Move the selection by `delta`, clamped at both ends: pressing
+/// up at the top or down at the bottom stays put (no wrap-around
+/// jump from one end of the list to the other).
+pub(crate) fn clamp_selection(selected: usize, delta: i32, total: usize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let cur = selected.min(total - 1) as i64;
+    (cur + delta as i64).clamp(0, total as i64 - 1) as usize
+}
+
+/// Number of section headers rendered for one slice of labels:
+/// the first row always heads a section, plus one header per
+/// label change inside the slice.
+fn section_count(labels: &[&str]) -> usize {
+    let mut count = 0;
+    let mut prev: Option<&str> = None;
+    for label in labels {
+        if prev != Some(label) {
+            count += 1;
+            prev = Some(label);
+        }
+    }
+    count
+}
+
+/// Maximum section-header count over every window of up to
+/// `max_rows` consecutive labels that rendering can show.
+/// Constant for a given hit list, so the panel height derived
+/// from it does not change while navigating between windows
+/// (and no rendered slice is ever taller than the panel).
+pub(crate) fn max_sections_in_window(labels: &[&str], max_rows: usize) -> usize {
+    let visible = labels.len().min(max_rows);
+    if visible == 0 {
+        return 0;
+    }
+    let last_start = labels.len() - visible;
+    (0..=last_start)
+        .map(|start| section_count(&labels[start..start + visible]))
+        .max()
+        .unwrap_or(0)
+}
+
+/// First rendered hit index for the current selection: the
+/// selection sits 3 rows below the top of its window, clamped
+/// so the window never runs past the end of the list.
+pub(crate) fn window_start_for(selected: usize, total: usize, max_rows: usize) -> usize {
+    if total <= max_rows {
+        0
+    } else {
+        selected
+            .min(total - 1)
+            .saturating_sub(3)
+            .min(total - max_rows)
+    }
+}
+
 fn fg() -> Hsla {
     hsla(0.0, 0.0, 1.0, 0.94)
 }
@@ -311,8 +368,19 @@ fn normalize_raster(bytes: &[u8]) -> Option<Vec<u8>> {
 pub struct LauncherView {
     input: Entity<InputState>,
     _input_sub: Subscription,
+    _activation_sub: Subscription,
     hits: Vec<Hit>,
+    /// Section-header count of the tallest renderable window.
+    /// Recomputed per query in `rebuild`; constant while
+    /// navigating, so the panel height never shifts under the
+    /// pointer or the arrow keys.
+    max_sections: usize,
     selected: usize,
+    /// True once the compositor has activated this window at
+    /// least once; guards against closing on a transient
+    /// inactive report during spawn.
+    seen_active: bool,
+    closed: bool,
     index: Arc<Index>,
     shared_index: Arc<Mutex<Arc<Index>>>,
     slot: Arc<Mutex<Option<AnyWindowHandle>>>,
@@ -348,10 +416,30 @@ impl LauncherView {
         let focus = input.read(cx).focus_handle(cx);
         focus.focus(window, cx);
 
+        // Close when the window loses OS focus (clicking another
+        // window or the desktop), like every other launcher.
+        // `Context::observe_window_activation` fires on both
+        // activation and deactivation; `Window::is_window_active`
+        // tells which. The `seen_active` guard keeps a transient
+        // inactive report before the first activation (window
+        // still mapping) from closing the panel on spawn.
+        let seen_active = window.is_window_active();
+        let activation_sub = cx.observe_window_activation(window, |this, window, _cx| {
+            if window.is_window_active() {
+                this.seen_active = true;
+            } else if this.seen_active && !this.closed {
+                this.close(window);
+            }
+        });
+
         let mut view = Self {
             input,
             _input_sub: input_sub,
+            _activation_sub: activation_sub,
+            max_sections: Self::stable_max_sections(&hits),
             hits,
+            seen_active,
+            closed: false,
             selected: 0,
             index,
             shared_index,
@@ -401,9 +489,18 @@ impl LauncherView {
         view
     }
 
+    /// Tallest-window section count for a hit list; see
+    /// `max_sections_in_window`.
+    fn stable_max_sections(hits: &[Hit]) -> usize {
+        let labels: Vec<&'static str> =
+            hits.iter().map(|hit| section_label(&hit.kind)).collect();
+        max_sections_in_window(&labels, MAX_ROWS)
+    }
+
     fn rebuild(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let q = self.input.read(cx).value().to_string();
         self.hits = build_hits(&q, &self.index);
+        self.max_sections = Self::stable_max_sections(&self.hits);
         self.selected = 0;
         self.ensure_icons();
         self.apply_height(window, cx);
@@ -411,39 +508,24 @@ impl LauncherView {
 
     /// First rendered hit index for the current selection.
     fn window_start(&self) -> usize {
-        let total = self.hits.len();
-        if total <= MAX_ROWS {
-            0
-        } else {
-            self.selected
-                .min(total - 1)
-                .saturating_sub(3)
-                .min(total - MAX_ROWS)
-        }
+        window_start_for(self.selected, self.hits.len(), MAX_ROWS)
     }
 
-    /// (panel height, results-area height) for the hits window
-    /// that render() will draw right now, section headers included.
+    /// (panel height, results-area height) for the current
+    /// query. Independent of the rendered slice: the row count
+    /// is always the full window and the section count is the
+    /// maximum over every renderable window (`max_sections`,
+    /// refreshed in `rebuild`), so the height is stable while
+    /// navigating and no slice can overflow the panel.
     fn layout_metrics(&self, cx: &Context<Self>) -> (f32, f32) {
         let q = self.input.read(cx).value().to_string();
         if q.trim().is_empty() {
             return (HEADER_H, 0.0);
         }
-        let start = self.window_start();
-        let mut sections = 0usize;
-        let mut prev: Option<&'static str> = None;
-        let mut rows = 0usize;
-        for hit in self.hits.iter().skip(start).take(MAX_ROWS) {
-            let label = section_label(&hit.kind);
-            if prev != Some(label) {
-                sections += 1;
-                prev = Some(label);
-            }
-            rows += 1;
-        }
+        let rows = self.visible();
         (
-            panel_height(false, rows, sections),
-            rows_area_height(rows, sections),
+            panel_height(false, rows, self.max_sections),
+            rows_area_height(rows, self.max_sections),
         )
     }
 
@@ -479,26 +561,51 @@ impl LauncherView {
         self.hits.len().min(MAX_ROWS)
     }
 
-    fn move_selection(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.hits.len();
-        if n == 0 {
+    fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.hits.is_empty() {
             return;
         }
-        let cur = self.selected.min(n - 1) as i32;
-        self.selected = (cur + delta).rem_euclid(n as i32) as usize;
-        // The visible window may gain or lose a section header.
-        self.apply_height(window, cx);
+        // Clamp at the ends and never resize here: the panel
+        // height is a per-query constant (see layout_metrics),
+        // so arrow-key navigation cannot resize the Wayland
+        // window mid-interaction.
+        let next = clamp_selection(self.selected, delta, self.hits.len());
+        if next != self.selected {
+            self.selected = next;
+            cx.notify();
+        }
+    }
+
+    /// Start fresh on (re)open via the daemon toggle: clear the
+    /// query, rebuild (which also restores the compact height),
+    /// and put keyboard focus back in the search input.
+    /// `set_value` emits no change event, hence the explicit
+    /// rebuild.
+    pub(crate) fn reset_for_reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.closed = false;
+        if window.is_window_active() {
+            self.seen_active = true;
+        }
+        self.input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.rebuild(window, cx);
+        let focus = self.input.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
         cx.notify();
     }
 
-    fn close(&self, window: &mut Window) {
+    fn close(&mut self, window: &mut Window) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
         if let Ok(mut g) = self.slot.lock() {
             *g = None;
         }
         window.remove_window();
     }
 
-    fn activate(&self, hit: Hit, window: &mut Window) {
+    fn activate(&mut self, hit: Hit, window: &mut Window) {
         let act = hit.act.clone();
         let index = self.index.clone();
         self.close(window);
@@ -582,10 +689,11 @@ impl Render for LauncherView {
                     this.selected = i;
                     this.activate(hit_click.clone(), window);
                 }))
-                .on_hover(cx.listener(move |this, _, window, cx| {
+                .on_hover(cx.listener(move |this, _, _, cx| {
+                    // Selection only: resizing on hover feeds back
+                    // through the pointer position under the row.
                     if this.selected != i {
                         this.selected = i;
-                        this.apply_height(window, cx);
                         cx.notify();
                     }
                 }))
@@ -693,19 +801,26 @@ impl Render for LauncherView {
             .on_action(cx.listener(|this, _: &CloseLauncher, window, _| {
                 this.close(window);
             }))
-            .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
-                this.move_selection(-1, window, cx);
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| {
+                this.move_selection(-1, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
-                this.move_selection(1, window, cx);
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| {
+                this.move_selection(1, cx);
             }))
             .child(panel)
     }
 }
 
+
+
+
 #[cfg(test)]
 mod tests {
-    use super::{encode_png, normalize_raster, rasterize_svg, ICON_CANVAS};
+    use super::{
+        clamp_selection, encode_png, max_sections_in_window, normalize_raster,
+        rasterize_svg, rows_area_height, section_count, window_start_for, ICON_CANVAS,
+        MAX_ROWS,
+    };
 
     fn png_bytes(w: u32, h: u32) -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255]));
@@ -742,5 +857,86 @@ mod tests {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="red"/></svg>"#;
         let out = rasterize_svg(svg).expect("svg rasterises");
         assert_eq!(canvas_size(&out), (ICON_CANVAS, ICON_CANVAS));
+    }
+
+
+    #[test]
+    fn selection_clamps_at_top_and_bottom() {
+        assert_eq!(clamp_selection(0, -1, 5), 0);
+        assert_eq!(clamp_selection(4, 1, 5), 4);
+        assert_eq!(clamp_selection(2, 1, 5), 3);
+        assert_eq!(clamp_selection(2, -1, 5), 1);
+    }
+
+    #[test]
+    fn selection_with_empty_list_is_zero() {
+        assert_eq!(clamp_selection(0, 1, 0), 0);
+        assert_eq!(clamp_selection(0, -1, 0), 0);
+    }
+
+    #[test]
+    fn selection_out_of_range_clamps_into_list() {
+        assert_eq!(clamp_selection(99, 1, 5), 4);
+        assert_eq!(clamp_selection(99, -1, 5), 3);
+    }
+
+    #[test]
+    fn window_start_anchors() {
+        assert_eq!(window_start_for(0, 19, 8), 0);
+        assert_eq!(window_start_for(5, 19, 8), 2);
+        assert_eq!(window_start_for(18, 19, 8), 11);
+        assert_eq!(window_start_for(100, 19, 8), 11);
+        assert_eq!(window_start_for(0, 5, 8), 0);
+        assert_eq!(window_start_for(4, 5, 8), 0);
+        assert_eq!(window_start_for(0, 0, 8), 0);
+    }
+
+    #[test]
+    fn stable_sections_single_kind() {
+        let labels = vec!["Applications"; 19];
+        assert_eq!(max_sections_in_window(&labels, MAX_ROWS), 1);
+    }
+
+    #[test]
+    fn stable_sections_mixed_kinds() {
+        // Windows spanning all three sections need 3 headers;
+        // that maximum is the stable height basis.
+        let mut labels = vec!["Applications"; 5];
+        labels.extend(vec!["Files & Folders"; 5]);
+        labels.extend(vec!["Web Search"; 5]);
+        assert_eq!(max_sections_in_window(&labels, MAX_ROWS), 3);
+    }
+
+    #[test]
+    fn stable_sections_alternating_kinds() {
+        let labels: Vec<&str> = (0..16)
+            .map(|i| if i % 2 == 0 { "Applications" } else { "Files & Folders" })
+            .collect();
+        assert_eq!(max_sections_in_window(&labels, MAX_ROWS), 8);
+    }
+
+    #[test]
+    fn stable_sections_empty_and_short_lists() {
+        assert_eq!(max_sections_in_window(&[], MAX_ROWS), 0);
+        let labels = ["Applications", "Applications", "Files & Folders"];
+        assert_eq!(max_sections_in_window(&labels, MAX_ROWS), 2);
+    }
+
+    #[test]
+    fn rendered_slice_never_exceeds_stable_height() {
+        let mut labels = vec!["Applications"; 5];
+        labels.extend(vec!["Files & Folders"; 5]);
+        labels.extend(vec!["Web Search"; 5]);
+        let stable = max_sections_in_window(&labels, MAX_ROWS);
+        let stable_h = rows_area_height(MAX_ROWS, stable);
+        for selected in 0..labels.len() {
+            let start = window_start_for(selected, labels.len(), MAX_ROWS);
+            let slice = &labels[start..start + MAX_ROWS];
+            let slice_h = rows_area_height(MAX_ROWS, section_count(slice));
+            assert!(
+                slice_h <= stable_h,
+                "selection {selected}: slice height {slice_h} exceeds stable {stable_h}"
+            );
+        }
     }
 }
