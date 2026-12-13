@@ -303,42 +303,198 @@ pub fn home_dir() -> PathBuf {
 
 // ------------------------------------------------------------ fuzzy
 
-/// Subsequence match with bonuses for word starts and runs.
-/// Returns `None` when the query is not a subsequence.
-pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
-    let q: Vec<char> = query.to_lowercase().chars().collect();
-    if q.is_empty() {
-        return Some(0);
+/// Lowercased text with the byte range of each char in the original,
+/// so matches can be reported as ranges of the original string.
+struct LowerText {
+    chars: Vec<char>,
+    ranges: Vec<(usize, usize)>,
+}
+
+fn lower_text(text: &str) -> LowerText {
+    let mut chars = Vec::new();
+    let mut ranges = Vec::new();
+    for lc in text.char_indices() {
+        let (start, c) = lc;
+        let end = start + c.len_utf8();
+        for low in c.to_lowercase() {
+            chars.push(low);
+            ranges.push((start, end));
+        }
     }
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    let mut score: i32 = 0;
-    let mut qi = 0usize;
-    let mut prev_hit: Option<usize> = None;
-    for (i, c) in t.iter().enumerate() {
-        if qi < q.len() && *c == q[qi] {
-            score += 1;
-            if i == 0 || !t[i - 1].is_alphanumeric() {
-                score += 6;
+    LowerText { chars, ranges }
+}
+
+fn is_word_start(chars: &[char], idx: usize) -> bool {
+    idx == 0 || !chars[idx - 1].is_alphanumeric()
+}
+
+/// Best contiguous occurrence of `q` in `t`: a word-start occurrence
+/// wins over a mid-word one; otherwise the earliest occurrence wins.
+/// Returns the char index where the occurrence starts.
+fn find_substring(q: &[char], t: &LowerText) -> Option<usize> {
+    if q.is_empty() || q.len() > t.chars.len() {
+        return None;
+    }
+    let mut best_mid: Option<usize> = None;
+    for start in 0..=(t.chars.len() - q.len()) {
+        if t.chars[start..start + q.len()] == *q {
+            if is_word_start(&t.chars, start) {
+                return Some(start);
             }
-            if let Some(p) = prev_hit {
-                if i == p + 1 {
-                    score += 8;
-                } else {
-                    score -= (i - p - 1) as i32;
+            if best_mid.is_none() {
+                best_mid = Some(start);
+            }
+        }
+    }
+    best_mid
+}
+
+fn byte_ranges(t: &LowerText, idxs: &[usize]) -> Vec<(usize, usize)> {
+    // Adjacent matched chars merge into one range so a contiguous
+    // substring highlights as a single run.
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &i in idxs {
+        let (start, end) = t.ranges[i];
+        if let Some(last) = out.last_mut() {
+            if last.1 == start {
+                last.1 = end;
+                continue;
+            }
+        }
+        out.push((start, end));
+    }
+    out
+}
+
+/// Tiered relevance match of `query` against a title (app name, file
+/// name, or system-action title). Tiers, highest first:
+///
+/// 1. Exact substring — whole-string equality, whole-string prefix,
+///    then a word-start substring (which covers word-prefix matches
+///    such as `zen` in `Zen Browser` or `brows` in `Browser`), then a
+///    mid-word substring. Within a tier, earlier and shorter wins.
+/// 2. Constrained subsequence — the tightest alignment of the query
+///    chars in order is kept only when it is dense: matched chars
+///    must cover at least 40% of the span from first to last match
+///    and no gap between consecutive matches may skip more than 4
+///    chars. So `zbr` matches `Zen Browser` (span 6, density 3/6,
+///    gaps 3 and 0) but `sed` does not match `Software Updater`
+///    (tightest span 11, density 3/11, gap 6) or `suspend` via the
+///    old scattered-subsequence rule.
+///
+/// Returns the score and the matched byte ranges in `text`
+/// (one contiguous range for a substring, one range per matched
+/// char for a subsequence). An empty query matches with score 0.
+pub fn match_score(query: &str, text: &str) -> Option<(i32, Vec<(usize, usize)>)> {
+    let q: Vec<char> = query.trim().to_lowercase().chars().collect();
+    if q.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let t = lower_text(text);
+
+    if let Some(start) = find_substring(&q, &t) {
+        let penalty = (start * 8 + (t.chars.len() - q.len()) * 2).min(800) as i32;
+        let base = if start == 0 && t.chars.len() == q.len() {
+            10000
+        } else if start == 0 {
+            9000
+        } else if is_word_start(&t.chars, start) {
+            8000
+        } else {
+            7000
+        };
+        let idxs: Vec<usize> = (start..start + q.len()).collect();
+        return Some((base - penalty, byte_ranges(&t, &idxs)));
+    }
+
+    if q.len() < 2 {
+        return None;
+    }
+    // Tightest subsequence alignment: for each possible first-char
+    // position take the earliest completion, keep the smallest span
+    // (then the earliest start).
+    let mut best: Option<(usize, usize, Vec<usize>)> = None;
+    for first in 0..t.chars.len() {
+        if t.chars[first] != q[0] {
+            continue;
+        }
+        let mut idxs = vec![first];
+        let mut pos = first + 1;
+        let mut ok = true;
+        for qc in &q[1..] {
+            match (pos..t.chars.len()).find(|&i| t.chars[i] == *qc) {
+                Some(i) => {
+                    idxs.push(i);
+                    pos = i + 1;
+                }
+                None => {
+                    ok = false;
+                    break;
                 }
             }
-            prev_hit = Some(i);
-            qi += 1;
+        }
+        if !ok {
+            continue;
+        }
+        let span = idxs[idxs.len() - 1] - first + 1;
+        let replace = match &best {
+            Some((bspan, _, _)) => span < *bspan,
+            None => true,
+        };
+        if replace {
+            best = Some((span, first, idxs));
         }
     }
-    if qi == q.len() {
-        if text.to_lowercase().contains(&query.to_lowercase()) {
-            score += 15;
-        }
-        Some(score)
-    } else {
-        None
+    let (span, _, idxs) = best?;
+    let max_gap = idxs.windows(2).map(|w| w[1] - w[0] - 1).max().unwrap_or(0);
+    // Density >= 2/5 (40%) and no gap skipping more than 4 chars.
+    if q.len() * 5 < span * 2 || max_gap > 4 {
+        return None;
     }
+    let skipped: usize = idxs.windows(2).map(|w| w[1] - w[0] - 1).sum();
+    let penalty = ((span * 10 + skipped * 5).min(800)) as i32;
+    Some((2000 - penalty, byte_ranges(&t, &idxs)))
+}
+
+/// Strict fallback match used for Exec basenames and system-action
+/// keywords: only a contiguous substring counts, never a scattered
+/// subsequence. `base` keeps fallbacks below every title match.
+fn substring_score(
+    query: &str,
+    text: &str,
+    base: i32,
+) -> Option<(i32, Vec<(usize, usize)>)> {
+    let q: Vec<char> = query.trim().to_lowercase().chars().collect();
+    if q.is_empty() {
+        return Some((base, Vec::new()));
+    }
+    let t = lower_text(text);
+    let start = find_substring(&q, &t)?;
+    let penalty = (start * 4 + t.chars.len().saturating_sub(q.len())).min(300) as i32;
+    let idxs: Vec<usize> = (start..start + q.len()).collect();
+    Some((base - penalty, byte_ranges(&t, &idxs)))
+}
+
+/// Binary basename of an Exec line, for the strict app fallback:
+/// `/usr/bin/mpv --fs` gives `mpv`; `env FOO=1 code` gives `code`.
+fn exec_basename(exec: &str) -> String {
+    let mut tokens = split_exec(exec).into_iter();
+    let Some(mut first) = tokens.next() else { return String::new() };
+    if first == "env" {
+        match tokens.find(|t| !t.contains('=')) {
+            Some(t) => first = t,
+            None => return String::new(),
+        }
+    }
+    Path::new(&first)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or(first)
+}
+
+/// Backwards-compatible score-only wrapper over [`match_score`].
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
+    match_score(query, text).map(|(s, _)| s)
 }
 
 // ------------------------------------------------------------ calculator
@@ -547,11 +703,15 @@ pub struct Hit {
     /// generic glyph tile when this is `None`.
     pub icon: Option<PathBuf>,
     pub is_dir: bool,
+    /// Byte ranges in `title` matched by the query, for highlight
+    /// rendering. Empty when the query matched only a fallback field
+    /// (Exec basename or system-action keywords) or not at all.
+    pub title_matches: Vec<(usize, usize)>,
 }
 
 impl Hit {
     fn new(title: String, sub: String, kind: &'static str, act: Act) -> Self {
-        Self { title, sub, kind, act, icon: None, is_dir: false }
+        Self { title, sub, kind, act, icon: None, is_dir: false, title_matches: Vec::new() }
     }
 }
 
@@ -628,38 +788,63 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
         )
     });
 
-    let mut apps: Vec<(i32, usize)> = index
+    // Apps: tiered match on the name; the Exec binary basename is a
+    // strict substring-only fallback (its ranges do not apply to the
+    // title, so title_matches stays empty for fallback hits).
+    let mut apps: Vec<(i32, Vec<(usize, usize)>, usize)> = index
         .apps
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
-            let s = fuzzy_score(q, &a.name)
-                .or_else(|| fuzzy_score(q, &a.exec))?;
-            Some((s, i))
+            if let Some((s, ranges)) = match_score(q, &a.name) {
+                Some((s, ranges, i))
+            } else {
+                substring_score(q, &exec_basename(&a.exec), 500).map(|(s, _)| (s, Vec::new(), i))
+            }
         })
         .collect();
     apps.sort_by(|a, b| b.0.cmp(&a.0));
     let mut app_hits: Vec<Hit> = Vec::new();
-    for (_, i) in apps.into_iter().take(6) {
-        app_hits.push(app_hit(i, &index.apps[i], index));
+    for (_, ranges, i) in apps.into_iter().take(6) {
+        app_hits.push(app_hit(i, &index.apps[i], ranges));
     }
 
-    let mut files: Vec<(i32, usize)> = index
+    // Files: tiered match on the file name, then dedupe by name
+    // (case-insensitive) so the same file copied into many folders,
+    // e.g. one icon per theme-pack directory, floods the results
+    // only once. Best score wins; ties keep the shortest path.
+    let mut files: Vec<(i32, usize, Vec<(usize, usize)>)> = index
         .files
         .iter()
         .enumerate()
         .filter_map(|(i, f)| {
-            let mut s = fuzzy_score(q, &f.name)?;
+            let (mut s, ranges) = match_score(q, &f.name)?;
             if s > 0 {
                 s -= f.name.len() as i32 / 8;
             }
-            Some((s, i))
+            Some((s, i, ranges))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| {
+            let pa = &index.files[a.1].path;
+            let pb = &index.files[b.1].path;
+            pa.as_os_str()
+                .len()
+                .cmp(&pb.as_os_str().len())
+                .then_with(|| pa.as_os_str().cmp(pb.as_os_str()))
+        })
+    });
     let mut file_hits: Vec<Hit> = Vec::new();
-    for (_, i) in files.into_iter().take(6) {
+    let mut seen_names = std::collections::HashSet::new();
+    for (_, i, ranges) in files {
+        if file_hits.len() >= 6 {
+            break;
+        }
         let f = &index.files[i];
+        if !seen_names.insert(f.name.to_lowercase()) {
+            continue;
+        }
         let mut hit = Hit::new(
             f.name.clone(),
             f.path.to_string_lossy().to_string(),
@@ -667,21 +852,26 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
             Act::OpenFile(i),
         );
         hit.is_dir = f.is_dir;
+        hit.title_matches = ranges;
         file_hits.push(hit);
     }
 
-    let mut sys: Vec<(i32, &SysAction)> = SYS_ACTIONS
+    // System actions: tiered match on the title; keywords are a
+    // strict substring-only fallback with no title ranges.
+    let mut sys: Vec<(i32, Vec<(usize, usize)>, &SysAction)> = SYS_ACTIONS
         .iter()
         .filter_map(|a| {
-            let s = fuzzy_score(q, a.title)
-                .or_else(|| fuzzy_score(q, a.keywords))?;
-            Some((s, a))
+            if let Some((s, ranges)) = match_score(q, a.title) {
+                Some((s, ranges, a))
+            } else {
+                substring_score(q, a.keywords, 400).map(|(s, _)| (s, Vec::new(), a))
+            }
         })
         .collect();
     sys.sort_by(|a, b| b.0.cmp(&a.0));
     let mut sys_hits: Vec<Hit> = Vec::new();
-    for (_, a) in sys.into_iter().take(5) {
-        sys_hits.push(sys_hit(a));
+    for (_, ranges, a) in sys.into_iter().take(5) {
+        sys_hits.push(sys_hit(a, ranges));
     }
 
     // Section order: Applications, Files, Calculator, Actions, Web.
@@ -703,7 +893,7 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
     hits
 }
 
-fn app_hit(i: usize, app: &AppEntry, _index: &Index) -> Hit {
+fn app_hit(i: usize, app: &AppEntry, title_matches: Vec<(usize, usize)>) -> Hit {
     let mut hit = Hit::new(
         app.name.clone(),
         if app.terminal {
@@ -715,11 +905,14 @@ fn app_hit(i: usize, app: &AppEntry, _index: &Index) -> Hit {
         Act::LaunchApp(i),
     );
     hit.icon = app.icon_path.clone();
+    hit.title_matches = title_matches;
     hit
 }
 
-fn sys_hit(a: &SysAction) -> Hit {
-    Hit::new(a.title.to_string(), a.sub.to_string(), "sys", Act::Sys(a.id))
+fn sys_hit(a: &SysAction, title_matches: Vec<(usize, usize)>) -> Hit {
+    let mut hit = Hit::new(a.title.to_string(), a.sub.to_string(), "sys", Act::Sys(a.id));
+    hit.title_matches = title_matches;
+    hit
 }
 
 // ------------------------------------------------------------ execute
@@ -886,6 +1079,129 @@ mod tests {
         assert!(fuzzy_score("calc", "Calculator").is_some());
         assert!(fuzzy_score("xyz", "Firefox").is_none());
         assert!(fuzzy_score("dark", "Toggle dark mode").is_some());
+    }
+
+    #[test]
+    fn tiered_match_ranges() {
+        // Prefix substring: one contiguous range over the original case.
+        let (score, ranges) = match_score("zen", "Zen Browser").unwrap();
+        assert!(score > 8000);
+        assert_eq!(ranges, vec![(0, 3)]);
+        assert_eq!(&"Zen Browser"[ranges[0].0..ranges[0].1], "Zen");
+
+        // Word-prefix substring inside the text.
+        let (_, ranges) = match_score("brows", "Zen Browser").unwrap();
+        assert_eq!(ranges, vec![(4, 9)]);
+        assert_eq!(&"Zen Browser"[ranges[0].0..ranges[0].1], "Brows");
+
+        // Mid-word substring still matches, below the prefix tiers.
+        let (mid, ranges) = match_score("row", "Zen Browser").unwrap();
+        assert_eq!(ranges, vec![(5, 8)]);
+        let (pre, _) = match_score("zen", "Zen Browser").unwrap();
+        assert!(pre > mid);
+
+        // Constrained subsequence: 'zbr' in 'Zen Browser' has span 6
+        // (density 3/6 >= 40%) and gaps of 3 and 0 chars (max 4), so
+        // it matches; adjacent matched chars merge into one range.
+        let (_, ranges) = match_score("zbr", "Zen Browser").unwrap();
+        let hit: String = ranges.iter().map(|&(s, e)| &"Zen Browser"[s..e]).collect();
+        assert_eq!(hit.to_lowercase(), "zbr");
+        assert_eq!(ranges, vec![(0, 1), (4, 6)]);
+    }
+
+    #[test]
+    fn sed_rejects_scattered_matches() {
+        for title in ["mpv Media Player", "Software Updater", "Files", "Video Player"] {
+            assert!(match_score("sed", title).is_none(), "sed must not match {title}");
+            assert!(fuzzy_score("sed", title).is_none(), "sed must not match {title}");
+        }
+        // Sleep: no 'd' in the title, and the keywords fallback is
+        // substring-only, so 'sed' (not a substring of them) misses.
+        assert!(match_score("sed", "Sleep").is_none());
+        let sleep = SYS_ACTIONS.iter().find(|a| a.id == "sleep").unwrap();
+        assert!(substring_score("sed", sleep.keywords, 400).is_none());
+        assert!(substring_score("suspend", sleep.keywords, 400).is_some());
+
+        // End to end: no app and no system action for 'sed'.
+        let idx = Index {
+            apps: [
+                ("mpv Media Player", "mpv"),
+                ("Software Updater", "update-manager"),
+                ("Files", "nautilus"),
+                ("Video Player", "totem"),
+            ]
+            .iter()
+            .map(|&(name, exec)| AppEntry {
+                name: name.to_string(),
+                exec: exec.to_string(),
+                icon: String::new(),
+                icon_path: None,
+                terminal: false,
+            })
+            .collect(),
+            files: Vec::new(),
+        };
+        let hits = build_hits("sed", &idx);
+        assert!(!hits.iter().any(|h| h.kind == "app"), "hits: {hits:?}");
+        assert!(!hits.iter().any(|h| h.kind == "sys"), "hits: {hits:?}");
+    }
+
+    #[test]
+    fn strict_fallbacks() {
+        // Exec basename substring hits with no title ranges.
+        let idx = Index {
+            apps: vec![AppEntry {
+                name: "Media Player".to_string(),
+                exec: "/usr/bin/mpv --fs".to_string(),
+                icon: String::new(),
+                icon_path: None,
+                terminal: false,
+            }],
+            files: Vec::new(),
+        };
+        let hits = build_hits("mpv", &idx);
+        let app = hits.iter().find(|h| h.kind == "app").unwrap();
+        assert_eq!(app.title, "Media Player");
+        assert!(app.title_matches.is_empty());
+        // Scattered subsequence in the Exec line no longer hits.
+        assert!(!build_hits("sed", &idx).iter().any(|h| h.kind == "app"));
+
+        // Keywords substring hits the Sleep action with no title ranges.
+        let hits = build_hits("suspend", &Index::default());
+        let sys = hits.iter().find(|h| h.kind == "sys").expect("suspend hits Sleep");
+        assert_eq!(sys.title, "Sleep");
+        assert!(sys.title_matches.is_empty());
+    }
+
+    #[test]
+    fn dedupe_files_by_name() {
+        let mut files = Vec::new();
+        for dir in ["MacTahoe-nord/a", "MacTahoe-nord/b/c", "MacTahoe-nord/d/e/f"] {
+            files.push(FileEntry {
+                name: "wallet-closed.svg".to_string(),
+                path: PathBuf::from(format!("/home/u/Downloads/{dir}/wallet-closed.svg")),
+                is_dir: false,
+            });
+        }
+        files.push(FileEntry {
+            name: "wallet-closed.svg".to_string(),
+            path: PathBuf::from("/home/u/wallet-closed.svg"),
+            is_dir: false,
+        });
+        files.push(FileEntry {
+            name: "wallet-notes.txt".to_string(),
+            path: PathBuf::from("/home/u/Documents/wallet-notes.txt"),
+            is_dir: false,
+        });
+        let idx = Index { apps: Vec::new(), files };
+        let hits = build_hits("wallet", &idx);
+        let file_hits: Vec<_> = hits.iter().filter(|h| h.kind == "file").collect();
+        // Same name collapses to one hit on the shortest path; the
+        // differently named file stays.
+        assert_eq!(file_hits.len(), 2);
+        let wallet = file_hits.iter().find(|h| h.title == "wallet-closed.svg").unwrap();
+        assert_eq!(wallet.sub, "/home/u/wallet-closed.svg");
+        assert_eq!(wallet.title_matches, vec![(0, 6)]);
     }
 
     #[test]

@@ -77,6 +77,66 @@ fn muted() -> Hsla {
 fn faint() -> Hsla {
     hsla(0.0, 0.0, 1.0, 0.38)
 }
+/// Accent colour for matched title runs (lit blue, readable on the
+/// dark translucent panel).
+fn accent() -> Hsla {
+    hsla(0.58, 0.85, 0.72, 1.0)
+}
+
+/// Row title as a run of text divs: matched runs in accent colour
+/// and bold, unmatched runs in the normal foreground. Stays a
+/// single nowrap line, clipped by the row's `overflow_hidden`.
+fn title_element(hit: &Hit) -> AnyElement {
+    let mut ranges: Vec<(usize, usize)> = hit
+        .title_matches
+        .iter()
+        .copied()
+        .filter(|&(s, e)| {
+            s < e
+                && e <= hit.title.len()
+                && hit.title.is_char_boundary(s)
+                && hit.title.is_char_boundary(e)
+        })
+        .collect();
+    ranges.sort_unstable();
+    // Merge overlapping or adjacent ranges (subsequence matches
+    // arrive as one range per char).
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    let mut segments: Vec<(String, bool)> = Vec::new();
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        if s > cursor {
+            segments.push((hit.title[cursor..s].to_string(), false));
+        }
+        segments.push((hit.title[s..e].to_string(), true));
+        cursor = e;
+    }
+    if cursor < hit.title.len() {
+        segments.push((hit.title[cursor..].to_string(), false));
+    }
+    if segments.is_empty() {
+        segments.push((hit.title.clone(), false));
+    }
+    let mut row = h_flex().min_w_0().overflow_hidden().items_center();
+    for (text, matched) in segments {
+        let mut run = div()
+            .flex_shrink_0()
+            .text_size(px(15.0))
+            .whitespace_nowrap()
+            .text_color(if matched { accent() } else { fg() });
+        if matched {
+            run = run.font_weight(FontWeight::BOLD);
+        }
+        row = row.child(run.child(text));
+    }
+    row.into_any_element()
+}
 
 fn kind_icon(hit: &Hit) -> &'static str {
     match &hit.act {
@@ -500,7 +560,7 @@ impl Render for LauncherView {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(faint())
-                                .child(label.to_uppercase()),
+                                .child(label.to_string()),
                         ),
                 );
             }
@@ -534,14 +594,7 @@ impl Render for LauncherView {
                     v_flex()
                         .gap(px(1.0))
                         .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .text_color(fg())
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .child(hit.title.clone()),
-                        )
+                        .child(title_element(&hit))
                         .child(
                             div()
                                 .text_size(px(12.0))
