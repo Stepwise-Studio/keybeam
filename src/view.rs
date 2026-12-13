@@ -127,15 +127,22 @@ pub(crate) fn window_start_for(selected: usize, total: usize, max_rows: usize) -
 }
 
 fn fg() -> Hsla {
-    hsla(0.0, 0.0, 1.0, 0.94)
+    // Zinc-200: the fuller foreground everything else sits under.
+    hsla(240.0 / 360.0, 0.04, 0.91, 1.0)
 }
 fn muted() -> Hsla {
-    hsla(0.0, 0.0, 1.0, 0.55)
+    // Zinc-400.
+    hsla(240.0 / 360.0, 0.04, 0.65, 1.0)
 }
-/// Accent colour for matched title runs (lit blue, readable on the
-/// dark translucent panel).
+
+/// Zinc-500 for the quietest text (section labels).
+fn faint() -> Hsla {
+    hsla(240.0 / 360.0, 0.04, 0.46, 1.0)
+}
+/// Match colour for title runs: bright zinc-50, so matched text
+/// reads as lit white against the fuller zinc of the rest.
 fn accent() -> Hsla {
-    hsla(0.58, 0.85, 0.72, 1.0)
+    hsla(240.0 / 360.0, 0.04, 0.98, 1.0)
 }
 
 /// Row title as a run of text divs: matched runs in accent colour
@@ -917,7 +924,7 @@ impl Render for LauncherView {
                                     div()
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(muted())
+                                        .text_color(faint())
                                         .child(label.to_string()),
                                 ),
                         ),
@@ -934,7 +941,7 @@ impl Render for LauncherView {
                 .cursor_pointer()
                 .when(is_sel, |r| r.bg(Hsla { a: 0.13, ..hsla(0.0, 0.0, 1.0, 1.0) }))
                 .when(!is_sel && is_hover, |r| {
-                    r.bg(Hsla { a: 0.06, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                    r.bg(Hsla { a: 0.28, ..hsla(0.0, 0.0, 0.0, 1.0) })
                 })
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     this.selected = i;
