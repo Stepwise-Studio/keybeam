@@ -8,6 +8,7 @@
 //! daemon over a Unix socket to show or hide the centred transparent
 //! launcher window. The app index is scanned once on a worker thread.
 
+mod assets;
 mod providers;
 mod view;
 
@@ -292,7 +293,7 @@ fn run_daemon(show_on_start: bool) {
 
     gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             gpui_kit::component::Theme::change(

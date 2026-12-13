@@ -197,27 +197,28 @@ fn title_element(hit: &Hit) -> AnyElement {
 
 fn kind_icon(hit: &Hit) -> &'static str {
     match &hit.act {
-        Act::Sys("dark") => "icons/moon.svg",
-        Act::Sys("lock") => "icons/lock.svg",
-        Act::Sys("poweroff") => "icons/power.svg",
-        Act::Sys("reboot") => "icons/rotate-ccw.svg",
-        Act::Sys("logout") => "icons/log-out.svg",
-        Act::Sys("wifi") => "icons/wifi.svg",
-        Act::Sys("bluetooth") => "icons/bluetooth.svg",
-        Act::Sys("screenshot") => "icons/camera.svg",
-        Act::Sys("terminal") => "icons/terminal.svg",
-        Act::Sys("settings") => "icons/settings.svg",
-        Act::Sys(_) => "icons/zap.svg",
-        Act::LaunchApp(_) => "icons/layout-grid.svg",
+        Act::Sys("dark") => "icons/huge/moon-02.svg",
+        Act::Sys("lock") => "icons/huge/lock.svg",
+        Act::Sys("poweroff") => "icons/huge/power.svg",
+        Act::Sys("reboot") => "icons/huge/refresh-ccw.svg",
+        Act::Sys("logout") => "icons/huge/log-out.svg",
+        Act::Sys("wifi") => "icons/huge/wifi-01.svg",
+        Act::Sys("bluetooth") => "icons/huge/bluetooth.svg",
+        Act::Sys("screenshot") => "icons/huge/camera-01.svg",
+        Act::Sys("terminal") => "icons/huge/terminal.svg",
+        Act::Sys("settings") => "icons/huge/settings-01.svg",
+        Act::Sys("sleep") => "icons/huge/sleeping.svg",
+        Act::Sys(_) => "icons/huge/zap.svg",
+        Act::LaunchApp(_) => "icons/huge/layout-grid.svg",
         Act::OpenFile(_) => {
             if hit.is_dir {
-                "icons/folder.svg"
+                "icons/huge/folder-01.svg"
             } else {
-                "icons/file.svg"
+                "icons/huge/file-01.svg"
             }
         }
-        Act::CopyText(_) => "icons/calculator.svg",
-        Act::OpenUrl(_) => "icons/globe.svg",
+        Act::CopyText(_) => "icons/huge/calculator-01.svg",
+        Act::OpenUrl(_) => "icons/huge/globe.svg",
     }
 }
 
@@ -785,7 +786,7 @@ impl Render for LauncherView {
                     .top(px(-2.0))
                     .child(
                         svg()
-                            .path("icons/search.svg".to_string())
+                            .path("icons/huge/search-01.svg".to_string())
                             .size(px(20.0))
                             .text_color(muted()),
                     ),
