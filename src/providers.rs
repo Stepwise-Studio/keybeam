@@ -190,8 +190,93 @@ fn split_exec(s: &str) -> Vec<String> {
     out
 }
 
-/// Resolve a freedesktop icon name to a file: scalable SVG first,
-/// then the largest raster sizes, across the standard icon roots.
+/// Resolve a freedesktop icon name to a file via a one-time scan
+/// of every icon root: any theme, any size directory.
+/// Scalable SVGs rank highest, then the largest raster sizes.
+fn icon_index() -> &'static std::collections::HashMap<String, PathBuf> {
+    static INDEX: std::sync::OnceLock<std::collections::HashMap<String, PathBuf>> =
+        std::sync::OnceLock::new();
+    INDEX.get_or_init(build_icon_index)
+}
+
+fn build_icon_index() -> std::collections::HashMap<String, PathBuf> {
+    use std::collections::HashMap;
+    let mut best: HashMap<String, (i32, PathBuf)> = HashMap::new();
+    let mut offer = |name: String, score: i32, path: PathBuf| {
+        let replace = match best.get(&name) {
+            Some((cur, _)) => score > *cur,
+            None => true,
+        };
+        if replace {
+            best.insert(name, (score, path));
+        }
+    };
+    fn scan_apps_dir(
+        dir: &Path,
+        rank: i32,
+        offer: &mut impl FnMut(String, i32, PathBuf),
+    ) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) else {
+                continue;
+            };
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let score = rank * 10 + if ext == "svg" { 1 } else { 0 };
+            offer(stem, score, path);
+        }
+    }
+    fn size_rank(dirname: &str) -> Option<i32> {
+        let (base, mult) = match dirname.strip_suffix("@2x") {
+            Some(b) => (b, 2),
+            None => (dirname, 1),
+        };
+        let (a, b) = base.split_once('x')?;
+        if a != b {
+            return None;
+        }
+        a.parse::<i32>().ok().map(|n| n * mult)
+    }
+
+    let home = home_dir();
+    let roots = [
+        home.join(".local/share/icons"),
+        PathBuf::from("/usr/share/icons"),
+        PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+        home.join(".local/share/flatpak/exports/share/icons"),
+    ];
+    for root in &roots {
+        scan_apps_dir(&root.join("pixmaps"), 1, &mut offer);
+        let Ok(themes) = std::fs::read_dir(root) else { continue };
+        for theme in themes.flatten() {
+            let theme_path = theme.path();
+            if !theme_path.is_dir() {
+                continue;
+            }
+            scan_apps_dir(&theme_path.join("apps"), 1, &mut offer);
+            scan_apps_dir(&theme_path.join("apps/scalable"), 1000, &mut offer);
+            let Ok(entries) = std::fs::read_dir(&theme_path) else { continue };
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let dname = entry.file_name().to_string_lossy().to_string();
+                if dname == "scalable" {
+                    scan_apps_dir(&dir.join("apps"), 1000, &mut offer);
+                } else if let Some(rank) = size_rank(&dname) {
+                    scan_apps_dir(&dir.join("apps"), rank, &mut offer);
+                }
+            }
+        }
+    }
+    best.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
 pub(crate) fn resolve_icon(name: &str) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
@@ -209,51 +294,7 @@ pub(crate) fn resolve_icon(name: &str) -> Option<PathBuf> {
         }
         return None;
     }
-    let home = home_dir();
-    let roots: Vec<PathBuf> = [
-        home.join(".local/share/icons"),
-        PathBuf::from("/usr/share/icons"),
-        PathBuf::from("/var/lib/flatpak/exports/share/icons"),
-        home.join(".local/share/flatpak/exports/share/icons"),
-    ]
-    .into_iter()
-    .collect();
-    let themes = ["hicolor", "Yaru", "Yaru-dark", "Adwaita", "breeze", "Papirus", "elementary"];
-    for root in &roots {
-        for theme in themes {
-            let base = root.join(theme);
-            for sub in ["scalable/apps", "apps/scalable"] {
-                let svg = base.join(sub).join(format!("{name}.svg"));
-                if svg.exists() {
-                    return Some(svg);
-                }
-            }
-        }
-    }
-    for size in ["512", "256", "192", "128", "96", "64", "48", "32", "24", "22", "16"] {
-        for suffix in ["", "@2x"] {
-            for root in &roots {
-                for theme in themes {
-                    let base = root.join(theme).join(format!("{size}x{size}{suffix}/apps"));
-                    for ext in ["png", "svg"] {
-                        let p = base.join(format!("{name}.{ext}"));
-                        if p.exists() {
-                            return Some(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for dir in ["/usr/share/pixmaps", "/usr/local/share/pixmaps"] {
-        for ext in ["svg", "png", "xpm"] {
-            let p = Path::new(dir).join(format!("{name}.{ext}"));
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-    None
+    icon_index().get(name).cloned()
 }
 
 pub fn home_dir() -> PathBuf {
