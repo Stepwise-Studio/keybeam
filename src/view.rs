@@ -30,7 +30,7 @@ pub(crate) const ROW_H: f32 = 52.0;
 /// Height of a section header row (Applications, Files, …).
 pub(crate) const SECTION_H: f32 = 30.0;
 /// Height of the Clipboard/Emoji pill row in results state.
-pub(crate) const PILL_ROW_H: f32 = 36.0;
+pub(crate) const PILL_ROW_H: f32 = 46.0;
 const ROW_GAP: f32 = 2.0;
 const LIST_PAD_V: f32 = 12.0;
 
@@ -205,6 +205,11 @@ fn title_element(hit: &Hit) -> AnyElement {
 }
 
 fn kind_icon(hit: &Hit) -> &'static str {
+    match hit.icon.as_deref().and_then(|p| p.to_str()) {
+        Some("icons/huge/text-01.svg") => return "icons/huge/text-01.svg",
+        Some("icons/huge/link-01.svg") => return "icons/huge/link-01.svg",
+        _ => {}
+    }
     match &hit.act {
         Act::Sys("dark") => "icons/huge/moon-02.svg",
         Act::Sys("lock") => "icons/huge/lock.svg",
@@ -727,6 +732,24 @@ impl LauncherView {
                                 ));
                             }
                         }
+                        // A link favicon may land after the
+                        // first render; pick it up on the next
+                        // tick instead of waiting for a retype.
+                        if this.mode == Mode::Clipboard {
+                            let titles: Vec<String> = this
+                                .hits
+                                .iter()
+                                .filter(|h| h.kind == "clip" && h.thumb.is_none())
+                                .map(|h| h.title.clone())
+                                .collect();
+                            if titles
+                                .iter()
+                                .any(|t| crate::providers::favicon_for_link(t).is_some())
+                            {
+                                this.rebuild(window, cx);
+                                cx.notify();
+                            }
+                        }
                     if Arc::ptr_eq(&this.index, &latest) {
                         false
                     } else {
@@ -758,7 +781,11 @@ impl LauncherView {
             Mode::Emoji => crate::providers::emoji_search(&q, 96),
             Mode::Clipboard => crate::providers::clip_search(&q),
         };
-        self.max_sections = Self::stable_max_sections(&self.hits);
+        self.max_sections = if self.clip_list_mode() {
+            0
+        } else {
+            Self::stable_max_sections(&self.hits)
+        };
         self.selected = 0;
         self.hovered = None;
         self.ensure_icons();
@@ -767,6 +794,14 @@ impl LauncherView {
 
     /// Pure emoji mode (the `emoji …` prefix): every hit is an
     /// emoji, so the panel renders a glyph grid, no titles.
+    /// Pure clipboard list (pill mode or the typed `clip …`
+    /// prefix): like the emoji grid, it needs no section
+    /// header, the pill already says where you are.
+    fn clip_list_mode(&self) -> bool {
+        self.mode == Mode::Clipboard
+            || (!self.hits.is_empty() && self.hits.iter().all(|h| h.kind == "clip"))
+    }
+
     fn emoji_grid_mode(&self) -> bool {
         self.mode == Mode::Emoji
             || (!self.hits.is_empty() && self.hits.iter().all(|h| h.kind == "emoji"))
@@ -1071,7 +1106,7 @@ impl Render for LauncherView {
             let is_hover = self.hovered == Some(i);
             let hit = (*hit).clone();
             let label = section_label(&hit.kind);
-            if prev_label != Some(label) {
+            if prev_label != Some(label) && !self.clip_list_mode() {
                 prev_label = Some(label);
                 rows = rows.child(
                     div()
@@ -1257,7 +1292,8 @@ impl Render for LauncherView {
                     h_flex()
                         .h(px(PILL_ROW_H))
                         .flex_shrink_0()
-                        .items_center()
+                        .items_start()
+                        .pt(px(8.0))
                         .px(px(16.0))
                         .gap(px(8.0))
                         .child(pill(

@@ -1179,6 +1179,99 @@ pub fn try_wl_copy_image(png: &Path) -> bool {
 
 /// Clipboard-mode hits for the `clip …` / `clipboard …` prefix.
 /// Empty rest shows every entry (max 5, newest first).
+/// One-line preview of copied text: whitespace (including
+/// newlines) flattened to single spaces, cut at 64 chars with
+/// an ellipsis so long copies truncate cleanly in the row.
+pub fn clip_preview(text: &str) -> String {
+    let flat: Vec<&str> = text.split_whitespace().collect();
+    let flat = flat.join(" ");
+    const MAX: usize = 64;
+    if flat.chars().count() > MAX {
+        let mut cut: String = flat.chars().take(MAX).collect();
+        cut.push('\u{2026}');
+        cut
+    } else {
+        flat
+    }
+}
+
+fn domain_of(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1)?;
+    let host = rest.split(['/', ':', '?', '#']).next()?;
+    let host = host.rsplit('@').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_lowercase())
+    }
+}
+
+fn favicon_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let dir = base.join("keybeam").join("favicons");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Cached link-preview icon for a domain. On a cache miss,
+/// starts one background fetch (Google's favicon service) and
+/// returns None; the row shows the link glyph until the file
+/// lands, then the preview on the next rebuild.
+fn favicon_cached_or_fetch(domain: &str) -> Option<PathBuf> {
+    let path = favicon_dir()?.join(format!("{domain}.png"));
+    if path.exists() {
+        return Some(path);
+    }
+    let set = set_global_inflight();
+    let fresh = set.lock().map(|mut g| g.insert(domain.to_string())).unwrap_or(false);
+    if fresh {
+        let domain = domain.to_string();
+        std::thread::spawn(move || {
+            let tmp = path.with_extension("tmp.png");
+            let url = format!("https://www.google.com/s2/favicons?domain={domain}&sz=64");
+            let ok = Command::new("curl")
+                .args(["-sL", "--fail", "--max-time", "6", "-o"])
+                .arg(&tmp)
+                .arg(&url)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+                && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false);
+            if ok {
+                let _ = std::fs::rename(&tmp, &path);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            if let Ok(mut g) = set_global_inflight().lock() {
+                g.remove(&domain);
+            }
+        });
+    }
+    None
+}
+
+/// Ready-made link preview for a row title, if its favicon
+/// has landed in the cache (see `favicon_cached_or_fetch`).
+pub fn favicon_for_link(title: &str) -> Option<PathBuf> {
+    if !is_link_text(title) {
+        return None;
+    }
+    favicon_cached_or_fetch(&domain_of(title)?)
+}
+
+fn set_global_inflight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    // Same set as in favicon_cached_or_fetch; kept in one place
+    // so the fetch thread can clear its in-flight mark.
+    static INFLIGHT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 pub fn clip_search(rest: &str) -> Vec<Hit> {
     let snap = clip_history()
         .lock()
@@ -1192,10 +1285,11 @@ pub fn clip_search(rest: &str) -> Vec<Hit> {
                 if !rest_lc.is_empty() && !t.to_lowercase().contains(&rest_lc) {
                     continue;
                 }
-                let preview: String = t.lines().next().unwrap_or("").chars().take(120).collect();
+                let preview = clip_preview(t);
+                let link = is_link_text(t);
                 let mut hit = Hit::new(
                     preview.clone(),
-                    if is_link_text(t) {
+                    if link {
                         "Link — Enter copies".into()
                     } else {
                         "Copied text — Enter copies".into()
@@ -1203,6 +1297,18 @@ pub fn clip_search(rest: &str) -> Vec<Hit> {
                     "clip",
                     Act::CopyClip(i),
                 );
+                hit.icon = Some(PathBuf::from(if link {
+                    "icons/huge/link-01.svg"
+                } else {
+                    "icons/huge/text-01.svg"
+                }));
+                if link {
+                    if let Some(domain) = domain_of(t)
+                        && let Some(fav) = favicon_cached_or_fetch(&domain)
+                    {
+                        hit.thumb = Some(fav);
+                    }
+                }
                 if !rest_lc.is_empty() {
                     if let Some((_, ranges)) = match_score(rest.trim(), &preview) {
                         hit.title_matches = ranges;
@@ -1933,6 +2039,23 @@ mod tests {
         let bare = build_hits("emoji ", &Index::default());
         assert!(bare.len() > 3000, "full collection, got {}", bare.len());
         assert!(bare.iter().all(|h| h.kind == "emoji"));
+    }
+
+    #[test]
+    fn clip_preview_flattens_and_truncates_with_ellipsis() {
+        assert_eq!(clip_preview("  hello\n  world\t again "), "hello world again");
+        let long = "word ".repeat(30);
+        let cut = clip_preview(&long);
+        assert!(cut.ends_with('\u{2026}'), "long text ends with ellipsis: {cut}");
+        assert_eq!(cut.chars().count(), 65);
+        assert_eq!(clip_preview("short"), "short");
+    }
+
+    #[test]
+    fn domain_of_extracts_host() {
+        assert_eq!(domain_of("https://Stepwise.Studio/a/b?q=1").as_deref(), Some("stepwise.studio"));
+        assert_eq!(domain_of("http://user@example.com:8080/x").as_deref(), Some("example.com"));
+        assert_eq!(domain_of("not a url"), None);
     }
 
     #[test]
