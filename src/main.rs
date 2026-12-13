@@ -156,7 +156,29 @@ async fn toggle_window(
                 .ok();
             match toggle_action(active) {
                 ToggleAction::Close => {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    // Fade out through the view when possible; fall
+                    // back to removing the window directly.
+                    let faded = handle
+                        .downcast::<gpui_kit::base::Root>()
+                        .and_then(|root_handle| {
+                            root_handle
+                                .update(cx, |root, window, cx| {
+                                    if let Ok(entity) =
+                                        root.view().clone().downcast::<LauncherView>()
+                                    {
+                                        let _ = entity
+                                            .update(cx, |view, cx| view.close(window, cx));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .ok()
+                        })
+                        .unwrap_or(false);
+                    if !faded {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
                     ToggleAction::Close
                 }
                 ToggleAction::Focus => {

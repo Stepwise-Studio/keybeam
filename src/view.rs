@@ -381,6 +381,11 @@ pub struct LauncherView {
     /// inactive report during spawn.
     seen_active: bool,
     closed: bool,
+    /// Fade-out in progress: render switches the panel to the
+    /// closing animation and `close` removes the window when it
+    /// ends. Guards against double timers from repeated
+    /// Esc / toggle / focus-loss closes.
+    closing: bool,
     index: Arc<Index>,
     shared_index: Arc<Mutex<Arc<Index>>>,
     slot: Arc<Mutex<Option<AnyWindowHandle>>>,
@@ -424,11 +429,11 @@ impl LauncherView {
         // inactive report before the first activation (window
         // still mapping) from closing the panel on spawn.
         let seen_active = window.is_window_active();
-        let activation_sub = cx.observe_window_activation(window, |this, window, _cx| {
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.seen_active = true;
             } else if this.seen_active && !this.closed {
-                this.close(window);
+                this.close(window, cx);
             }
         });
 
@@ -440,6 +445,7 @@ impl LauncherView {
             hits,
             seen_active,
             closed: false,
+            closing: false,
             selected: 0,
             index,
             shared_index,
@@ -468,7 +474,7 @@ impl LauncherView {
                 // Later ticks keep the 250ms index-refresh cadence
                 // and re-check the size, in case the first resize
                 // raced the compositor's initial configure.
-                let wait_ms = if first { 32 } else { 250 };
+                let wait_ms = if first { 1 } else { 250 };
                 first = false;
                 cx.background_executor()
                     .timer(Duration::from_millis(wait_ms))
@@ -599,6 +605,7 @@ impl LauncherView {
     /// rebuild.
     pub(crate) fn reset_for_reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.closed = false;
+        self.closing = false;
         if window.is_window_active() {
             self.seen_active = true;
         }
@@ -610,11 +617,29 @@ impl LauncherView {
         cx.notify();
     }
 
-    fn close(&mut self, window: &mut Window) {
+    /// Fade the panel out, then remove the window. Activation
+    /// uses `close_now` instead: launching should feel instant.
+    pub(crate) fn close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.closed || self.closing {
+            return;
+        }
+        self.closing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(110))
+                .await;
+            let _ = this.update_in(cx, |this, window, _| this.close_now(window));
+        })
+        .detach();
+    }
+
+    fn close_now(&mut self, window: &mut Window) {
         if self.closed {
             return;
         }
         self.closed = true;
+        self.closing = false;
         if let Ok(mut g) = self.slot.lock() {
             *g = None;
         }
@@ -624,7 +649,7 @@ impl LauncherView {
     fn activate(&mut self, hit: Hit, window: &mut Window) {
         let act = hit.act.clone();
         let index = self.index.clone();
-        self.close(window);
+        self.close_now(window);
         std::thread::spawn(move || execute(&act, &index));
     }
 
@@ -811,11 +836,27 @@ impl Render for LauncherView {
                 );
         }
 
+        // Open: quick fade-in on a strong ease-out. Close: shorter
+        // fade-out; `close` removes the window when it ends.
+        let panel = if self.closing {
+            panel.with_animation(
+                "keybeam-close",
+                Animation::new(Duration::from_millis(110)).with_easing(ease_in_out),
+                |el, delta| el.opacity(1.0 - delta),
+            )
+        } else {
+            panel.with_animation(
+                "keybeam-open",
+                Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            )
+        };
+
         div()
             .key_context("Keybeam")
             .size_full()
-            .on_action(cx.listener(|this, _: &CloseLauncher, window, _| {
-                this.close(window);
+            .on_action(cx.listener(|this, _: &CloseLauncher, window, cx| {
+                this.close(window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectUp, _, cx| {
                 this.move_selection(-1, cx);
