@@ -459,21 +459,36 @@ impl LauncherView {
         // bounds already. Height changes happen in rebuild().
         // Refresh when the background index scan lands.
         let shared = view.shared_index.clone();
-        view._poll = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
-            let latest = shared.lock().map(|g| g.clone()).unwrap_or_default();
-            let changed = this
-                .update_in(cx, |this, window, cx| {
-                    if !this.spawn_shrunk {
-                        this.spawn_shrunk = true;
+        view._poll = Some(cx.spawn(async move |this, cx| {
+            let mut first = true;
+            loop {
+                // First tick soon after mapping: shrink the tall
+                // spawn window within a frame or two so its empty
+                // shadowed area does not flash below the panel.
+                // Later ticks keep the 250ms index-refresh cadence
+                // and re-check the size, in case the first resize
+                // raced the compositor's initial configure.
+                let wait_ms = if first { 32 } else { 250 };
+                first = false;
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait_ms))
+                    .await;
+                let latest = shared.lock().map(|g| g.clone()).unwrap_or_default();
+                let changed = this
+                    .update_in(cx, |this, window, cx| {
                         let empty = this.input.read(cx).value().trim().is_empty();
                         if empty {
-                            window.resize(size(
-                                px(WINDOW_W + 2.0 * WINDOW_INSET),
-                                px(desired_height(true, 0, 0)),
-                            ));
+                            let want_h = desired_height(true, 0, 0);
+                            let tall = (window.viewport_size().height - px(want_h)).abs()
+                                > px(1.0);
+                            if tall {
+                                this.spawn_shrunk = true;
+                                window.resize(size(
+                                    px(WINDOW_W + 2.0 * WINDOW_INSET),
+                                    px(want_h),
+                                ));
+                            }
                         }
-                    }
                     if Arc::ptr_eq(&this.index, &latest) {
                         false
                     } else {
@@ -485,6 +500,7 @@ impl LauncherView {
                 })
                 .is_ok();
             let _ = changed;
+            }
         }));
         view
     }
