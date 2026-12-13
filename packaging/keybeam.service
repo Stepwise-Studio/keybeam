@@ -1,0 +1,12 @@
+[Unit]
+Description=Keybeam launcher daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=__BIN__ daemon
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

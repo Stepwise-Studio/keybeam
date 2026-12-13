@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keybeam — A fast launcher for Ubuntu</title>
+<meta name="description" content="Keybeam is a Spotlight-style launcher for Ubuntu. Search apps and files, calculate, search the web and run system actions from Alt+Space. Rust, no Electron.">
+<meta name="author" content="Stepwise Studio">
+<meta name="robots" content="index, follow">
+<meta name="theme-color" content="#0a0a0b">
+<link rel="canonical" href="https://keybeam.stepwise.studio/">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="describedby" type="text/plain" href="llms.txt">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Keybeam">
+<meta property="og:title" content="Keybeam — A fast launcher for Ubuntu">
+<meta property="og:description" content="Press Alt+Space and search your apps, files, maths and system actions from one small panel. Built in Rust. No Python, no GTK, no Electron.">
+<meta property="og:url" content="https://keybeam.stepwise.studio/">
+<meta property="og:image" content="https://keybeam.stepwise.studio/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Keybeam launcher panel open over a desktop, showing system actions with dark mode selected">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Keybeam — A fast launcher for Ubuntu">
+<meta name="twitter:description" content="Press Alt+Space and search your apps, files, maths and system actions from one small panel. Built in Rust. No Python, no GTK, no Electron.">
+<meta name="twitter:image" content="https://keybeam.stepwise.studio/og.jpg">
+<meta name="twitter:image:alt" content="Keybeam launcher panel open over a desktop, showing system actions with dark mode selected">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "name": "Keybeam",
+      "description": "Keybeam is a Spotlight-style launcher for Ubuntu. It fuzzy-searches installed apps and home-folder files, evaluates calculator expressions, searches the web with g, yt and gh prefixes, and runs system actions such as toggling dark mode from one Alt+Space window. Written in Rust with GPUI; no Python, GTK or Electron.",
+      "applicationCategory": "UtilitiesApplication",
+      "operatingSystem": "Linux",
+      "softwareVersion": "0.1.0",
+      "url": "https://keybeam.stepwise.studio/",
+      "image": "https://keybeam.stepwise.studio/og.jpg",
+      "codeRepository": "https://github.com/Stepwise-Studio/keybeam",
+      "downloadUrl": "https://github.com/Stepwise-Studio/keybeam/releases/latest",
+      "license": "https://github.com/Stepwise-Studio/keybeam/blob/main/LICENSE",
+      "isAccessibleForFree": true,
+      "offers": { "@type": "Offer", "price": 0, "priceCurrency": "USD" },
+      "author": { "@type": "Organization", "name": "Stepwise Studio", "url": "https://github.com/Stepwise-Studio" },
+      "sameAs": "https://github.com/Stepwise-Studio/keybeam",
+      "featureList": [
+        "Open anywhere with Alt+Space, bound through GNOME custom keybindings",
+        "Fuzzy search over installed apps from .desktop files, with real app icons",
+        "Fuzzy search over a home-folder file index built once at startup",
+        "Calculator for expressions such as 2+3*4 and sqrt(16); Enter copies the result",
+        "Web search prefixes: g for Google, yt for YouTube, gh for GitHub; plain queries offer Google",
+        "System actions: dark mode, sleep, lock, screenshot, terminal, Settings, Wi-Fi, Bluetooth, log out, restart, shut down",
+        "Native Rust daemon stays resident over a Unix socket, so repeat opens are instant",
+        "Centred translucent panel on GNOME and Wayland; no Python, GTK or Electron"
+      ]
+    },
+    {
+      "@type": "WebSite",
+      "name": "Keybeam",
+      "url": "https://keybeam.stepwise.studio/",
+      "publisher": { "@type": "Organization", "name": "Stepwise Studio", "url": "https://github.com/Stepwise-Studio" }
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What do I need to get started?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Just an Ubuntu computer. Build or install Keybeam, run keybeam bind once so GNOME connects Alt+Space to the launcher, and you are done. The binding goes through GNOME's custom keybindings, because Wayland does not let ordinary apps grab global keys themselves. Run keybeam unbind to remove it again." }
+        },
+        {
+          "@type": "Question",
+          "name": "How do I open it after installing?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Press Alt+Space, anywhere. The first press starts the background daemon if it is not running; after that, presses show and hide the same panel. Type to search, use Up and Down to move, Enter to open, and Esc to close. Mouse click and hover also work." }
+        },
+        {
+          "@type": "Question",
+          "name": "Does the panel blur my desktop behind it?",
+          "acceptedAnswer": { "@type": "Answer", "text": "No. The panel is translucent, so the desktop shows through around and behind it, and the frosted look is faked with transparency. True macOS-style backdrop blur is not available to ordinary apps on GNOME/Wayland, and GPUI's blurred background has no Linux implementation. An optional GNOME Shell extension that blurs this window could be added later; it is not shipped today." }
+        },
+        {
+          "@type": "Question",
+          "name": "Where does the search look?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Three places, all set up before you type: your apps, from the .desktop files on the system; your files, from a home-folder index scanned once at startup; and a built-in calculator, for expressions such as 2+3*4 or sqrt(16). Web search is handed to your browser: any query can go to Google, and g , yt and gh search Google, YouTube and GitHub." }
+        },
+        {
+          "@type": "Question",
+          "name": "Can it toggle dark mode and reach system actions?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Type dark and press Enter to toggle dark mode. The same list holds sleep, lock, shut down, restart and log out, Wi-Fi and Bluetooth toggles, a screenshot, a terminal, and Settings." }
+        },
+        {
+          "@type": "Question",
+          "name": "What is not in it yet?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Clipboard history, unit and currency conversion, and ranking results by recent or frequent use are planned, not built — they are listed as next steps, so this page does not promise them. The optional blur extension above is in the same boat. To stop the daemon, run keybeam quit. To remove the Alt+Space binding, run keybeam unbind." }
+        }
+      ]
+    }
+  ]
+}
+</script>
+<style>
+:root{
+  --bg:#0a0a0b; --fg:#f5f5f4; --muted:#a1a1aa; --faint:#71717a;
+  --line:rgba(255,255,255,.09); --panel:#131315; --radius:16px;
+  --font:-apple-system,"SF Pro Text","Inter","Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:var(--font);font-size:17px;line-height:1.55;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+.wrap{max-width:1040px;margin:0 auto;padding:0 24px}
+nav{display:flex;align-items:center;justify-content:space-between;padding:20px 0;border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;text-decoration:none}
+.brand img{width:26px;height:26px}
+.navlinks{display:flex;gap:26px;align-items:center;font-size:15px}
+.navlinks a{text-decoration:none;color:var(--muted)}
+.navlinks a:hover{color:var(--fg)}
+.btn{display:inline-block;padding:10px 18px;border-radius:999px;background:var(--fg);color:#0a0a0b;text-decoration:none;font-weight:600;font-size:15px}
+.btn.ghost{background:transparent;color:var(--fg);border:1px solid rgba(255,255,255,.18)}
+.hero{text-align:center;padding:88px 0 40px}
+.hero h1{font-size:clamp(44px,7vw,76px);line-height:1.04;letter-spacing:-.02em;margin:0 0 22px;font-weight:650}
+.hero h1 .muted{display:block;color:var(--faint)}
+.hero p{max-width:620px;margin:0 auto 32px;color:var(--muted);font-size:19px}
+.ctas{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-bottom:56px}
+.heroimg{max-width:760px;width:100%;border-radius:var(--radius);border:1px solid var(--line);box-shadow:0 24px 70px rgba(0,0,0,.5)}
+section{padding:72px 0;border-top:1px solid var(--line)}
+h2{font-size:clamp(28px,4vw,40px);letter-spacing:-.015em;margin:0 0 14px;font-weight:650}
+.lead{color:var(--muted);max-width:640px;margin:0 0 40px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:24px}
+.tile .num{font-family:var(--mono);font-size:12px;color:var(--faint);letter-spacing:.08em}
+.tile h3{margin:10px 0 8px;font-size:18px}
+.tile p{margin:0;color:var(--muted);font-size:15.5px}
+code{font-family:var(--mono);font-size:.88em;background:rgba(255,255,255,.07);padding:1px 6px;border-radius:6px}
+.term{background:#0d0d0f;border:1px solid var(--line);border-radius:var(--radius);padding:20px 22px;font-family:var(--mono);font-size:14.5px;line-height:1.7;overflow-x:auto;white-space:pre}
+.term .dim{color:var(--faint)}
+.note{color:var(--muted);font-size:15px;max-width:680px}
+details{border-top:1px solid var(--line);padding:18px 0}
+details:last-of-type{border-bottom:1px solid var(--line)}
+summary{cursor:pointer;font-weight:600;font-size:17px;list-style:none}
+summary::-webkit-details-marker{display:none}
+details p{color:var(--muted);margin:10px 0 0;max-width:720px}
+footer{border-top:1px solid var(--line);padding:36px 0 48px;color:var(--faint);font-size:14px}
+footer .row{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}
+footer a{color:var(--muted);text-decoration:none;margin-left:18px}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav>
+  <a class="brand" href="#"><img src="favicon.svg" alt="">Keybeam</a>
+  <div class="navlinks">
+    <a href="#features">Features</a>
+    <a href="#how">How it works</a>
+    <a href="#install">Install</a>
+    <a href="https://github.com/Stepwise-Studio/keybeam">GitHub</a>
+    <a class="btn" href="https://github.com/Stepwise-Studio/keybeam/releases/latest">Download</a>
+  </div>
+</nav>
+<header class="hero">
+  <h1>Everything,<span class="muted">one keystroke away.</span></h1>
+  <p>Press Alt+Space and search your apps, files, maths and system actions from one small panel on your Ubuntu desktop. Built in Rust. No Python, no GTK, no Electron.</p>
+  <div class="ctas">
+    <a class="btn" href="https://github.com/Stepwise-Studio/keybeam/releases/latest">Download for Linux</a>
+    <a class="btn ghost" href="https://github.com/Stepwise-Studio/keybeam">Star on GitHub</a>
+  </div>
+  <img class="heroimg" src="hero.png" width="830" height="600" alt="Keybeam launcher panel open over a desktop, listing system actions with Toggle dark mode selected">
+</header>
+<section id="features">
+  <h2>Built for the whole desktop.</h2>
+  <p class="lead">Everything you reach for during the day, in one panel: open an app, find a file, work out a sum, search the web, change a system setting. Press Alt+Space and type.</p>
+  <div class="tiles">
+    <div class="tile"><div class="num">01</div><h3>Open any app, without hunting for it.</h3><p>Apps come from the <code>.desktop</code> files already on your system, fuzzy matched as you type, with their real icons. Type the first letters, press Enter, and the app opens.</p></div>
+    <div class="tile"><div class="num">02</div><h3>Your files, from the keyboard.</h3><p>Files come from an index of your home folder, scanned once when Keybeam starts. They are there when you press Alt+Space, not fetched while you wait.</p></div>
+    <div class="tile"><div class="num">03</div><h3>Maths, answered where you type.</h3><p>Type an expression such as <code>2+3*4</code>, <code>200*10%</code> or <code>sqrt(16)</code> and the answer is in the list. Press Enter to copy the result.</p></div>
+    <div class="tile"><div class="num">04</div><h3>Search the web, without opening a tab first.</h3><p>Any query can be sent to Google. Prefixes narrow it down: <code>g </code> for Google, <code>yt </code> for YouTube, <code>gh </code> for GitHub.</p></div>
+    <div class="tile"><div class="num">05</div><h3>System actions, without leaving the panel.</h3><p>Sleep, lock, shut down, restart and log out are in the same list as your apps. So are toggles for Wi-Fi and Bluetooth, a screenshot, a terminal, Settings — and dark mode. Type <code>dark</code> and Enter to toggle it.</p></div>
+    <div class="tile"><div class="num">06</div><h3>Keyboard first. Mouse if you want it.</h3><p>Up and Down move through the results, Enter opens the selected one, and Esc closes the panel. Clicking and hovering work too, for the times your hand is already on the mouse.</p></div>
+  </div>
+</section>
+<section id="how">
+  <h2>One daemon, always ready.</h2>
+  <p class="lead">Keybeam is not an app you keep open. It is a small background process that puts one panel on your screen when you ask for it, and takes it away again when you are done.</p>
+  <div class="tiles">
+    <div class="tile"><div class="num">01</div><h3>A daemon stays running, with no window.</h3><p>One background process stays alive and shows nothing. When you press Alt+Space, it creates the launcher window. When you close it, the window goes away and the process waits for the next press. Because the process is already running, repeat opens are fast.</p></div>
+    <div class="tile"><div class="num">02</div><h3>Alt+Space comes from GNOME, not from a grabbed key.</h3><p>Wayland does not let ordinary apps grab global keys, so Alt+Space is bound through GNOME's custom keybindings (<code>keybeam bind</code>). Pressing it runs <code>keybeam toggle</code>, which talks to the waiting daemon over a Unix socket at <code>$XDG_RUNTIME_DIR/keybeam.sock</code> and asks it to show or hide the panel.</p></div>
+    <div class="tile"><div class="num">03</div><h3>The panel is a GPUI window, drawn in Rust.</h3><p>The panel is a centred, borderless GPUI window — the same Rust stack as the <code>files</code> and OpenDialogue apps. The app and file index is built once, on a worker thread, when Keybeam starts. Drawing the list only reads memory.</p></div>
+  </div>
+  <p class="note" style="margin-top:28px">About the look. The panel is translucent, so your desktop shows through around it. It does not blur what is behind it: ordinary apps cannot do macOS-style backdrop blur on GNOME/Wayland, so the frosted look is faked with transparency. A small GNOME Shell extension that blurs this window could be added later. It is not part of Keybeam today.</p>
+</section>
+<section id="install">
+  <h2>Install it, then press Alt+Space.</h2>
+  <p class="lead">Ubuntu is all you need. The installer puts Keybeam in <code>~/.local/bin</code> and binds Alt+Space in GNOME settings, so the launcher is one keypress away from the moment it finishes. The download is about 17 MB.</p>
+  <div class="term"><span class="dim">$</span> curl -fsSL https://raw.githubusercontent.com/Stepwise-Studio/keybeam/main/packaging/install.sh | sh</div>
+  <p class="note">After installing, press Alt+Space in any app. Prefer a manual install or a release tarball? Get one from <a href="https://github.com/Stepwise-Studio/keybeam/releases/latest">the latest release</a> (version 0.1.0). Starting at login is optional; the installer prints the one <code>systemctl --user</code> command for it, and the daemon starts on first use either way.</p>
+  <p class="note">Prefer to build it yourself? Clone the repo, then:</p>
+  <div class="term"><span class="dim">$</span> cargo build --release
+<span class="dim">$</span> ./target/release/keybeam bind</div>
+  <p class="note">Status: Linux, for Ubuntu with GNOME on Wayland. Not yet included: clipboard history, unit and currency conversion, and ranking by recent or frequent use.</p>
+</section>
+<section id="faq">
+  <h2>Before you install.</h2>
+  <details><summary>What do I need to get started?</summary><p>Just an Ubuntu computer. Build or install Keybeam, run <code>keybeam bind</code> once so GNOME connects Alt+Space to the launcher, and you are done. The binding goes through GNOME's custom keybindings, because Wayland does not let ordinary apps grab global keys themselves. Run <code>keybeam unbind</code> to remove it again.</p></details>
+  <details><summary>How do I open it after installing?</summary><p>Press Alt+Space, anywhere. The first press starts the background daemon if it is not running; after that, presses show and hide the same panel. Type to search, use Up and Down to move, Enter to open, and Esc to close. Mouse click and hover also work.</p></details>
+  <details><summary>Does the panel blur my desktop behind it?</summary><p>No. The panel is translucent, so the desktop shows through around and behind it, and the frosted look is faked with transparency. True macOS-style backdrop blur is not available to ordinary apps on GNOME/Wayland, and GPUI's blurred background has no Linux implementation. An optional GNOME Shell extension that blurs this window could be added later; it is not shipped today.</p></details>
+  <details><summary>Where does the search look?</summary><p>Three places, all set up before you type: your apps, from the <code>.desktop</code> files on the system; your files, from a home-folder index scanned once at startup; and a built-in calculator, for expressions such as <code>2+3*4</code> or <code>sqrt(16)</code>. Web search is handed to your browser: any query can go to Google, and <code>g </code>, <code>yt </code> and <code>gh </code> search Google, YouTube and GitHub.</p></details>
+  <details><summary>Can it toggle dark mode and reach system actions?</summary><p>Yes. Type <code>dark</code> and press Enter to toggle dark mode. The same list holds sleep, lock, shut down, restart and log out, Wi-Fi and Bluetooth toggles, a screenshot, a terminal, and Settings.</p></details>
+  <details><summary>What is not in it yet?</summary><p>Clipboard history, unit and currency conversion, and ranking results by recent or frequent use are planned, not built — they are listed as next steps, so this page does not promise them. The optional blur extension above is in the same boat. To stop the daemon, run <code>keybeam quit</code>. To remove the Alt+Space binding, run <code>keybeam unbind</code>.</p></details>
+</section>
+<footer>
+  <div class="row">
+    <div>© 2026 Stepwise Studio · Keybeam — MIT</div>
+    <div><a href="#features">Features</a><a href="#how">How it works</a><a href="#install">Install</a><a href="#faq">FAQ</a><a href="https://github.com/Stepwise-Studio/keybeam">GitHub</a></div>
+  </div>
+  <p>Built in Rust with GPUI. No Python, no GTK, no Electron.</p>
+</footer>
+</div>
+</body>
+</html>

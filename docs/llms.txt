@@ -1,0 +1,53 @@
+# Keybeam
+
+> A Spotlight-style launcher for Ubuntu, written in Rust with GPUI. Press Alt+Space anywhere to fuzzy-search apps and files, calculate, search the web and run system actions from one centred panel. No Python, no GTK, no Electron, no account.
+
+Base URL: https://keybeam.stepwise.studio/
+
+## What it is
+
+Keybeam is a desktop launcher for Ubuntu on GNOME. One long-lived daemon owns a centred, borderless, translucent window; a tiny client command toggles it over a Unix socket, so repeat opens are fast. The app and file index is scanned once on a worker thread at startup and searched in memory.
+
+Key facts:
+
+- Platform: Linux desktop, Ubuntu with GNOME and Wayland. Alt+Space is bound through GNOME custom keybindings because Wayland does not let ordinary apps grab global keys.
+- Built with: Rust and GPUI (gpui-kit 0.13). No Python, GTK or Electron, unlike Ulauncher, which it replaces.
+- Search: installed apps from .desktop files and files from a home-folder index, both fuzzy-matched with real app icons where available.
+- Calculator: type maths like `2+3*4`, `200*10%` or `sqrt(16)`; Enter copies the result. Percentages, `pi` and `e` are supported.
+- Web: any query offers a Google search in your default browser. Prefixes `g `, `yt ` and `gh ` search Google, YouTube and GitHub directly.
+- System actions: toggle dark mode, sleep, lock screen, screenshot, open terminal, open Settings, toggle Wi-Fi, toggle Bluetooth, log out, restart, shut down.
+- Keys: Up and Down to move, Enter to open or copy, Esc to close. Mouse click and hover also work.
+- Data and privacy: no account, no telemetry. The index lives in memory; the only runtime file is the control socket at `$XDG_RUNTIME_DIR/keybeam.sock`. Only web searches leave the machine, and only when you pick one.
+- Appearance: a 720px translucent panel anchored near the top third of the screen, faking the frosted look with alpha because GPUI blur has no Linux implementation yet.
+- Current version: 0.1.0. Licence: MIT.
+
+## Install and use
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Stepwise-Studio/keybeam/main/packaging/install.sh | sh
+```
+
+Or build from source:
+
+```bash
+cargo build --release
+./target/release/keybeam bind   # bind Alt+Space in GNOME settings
+```
+
+Optional: link `packaging/keybeam.service` (with its `__BIN__` placeholder substituted by the installer, or by hand) with `systemctl --user` to start the daemon at login. Day to day: `keybeam toggle` shows or hides the launcher, `keybeam unbind` removes the shortcut, and `keybeam quit` stops the daemon.
+
+## FAQ highlights
+
+- What do I need to get started? Just an Ubuntu computer. Build or install Keybeam, run `keybeam bind` once so GNOME connects Alt+Space to the launcher, and you are done.
+- How do I open it after installing? Press Alt+Space, anywhere. The first press starts the background daemon if it is not running; after that, presses show and hide the same panel.
+- Does the panel blur my desktop behind it? No. The panel is translucent and the frosted look is faked with transparency; true backdrop blur is not available to ordinary apps on GNOME/Wayland today.
+- Where does the search look? Apps from `.desktop` files, files from a home-folder index scanned once at startup, and a built-in calculator. Web search goes to your browser via Google or the `g `, `yt ` and `gh ` prefixes.
+- Can it toggle dark mode and reach system actions? Yes. Type `dark` and press Enter; the same list holds sleep, lock, shut down, restart, log out, Wi-Fi and Bluetooth toggles, a screenshot, a terminal, and Settings.
+- What is not in it yet? Clipboard history, unit and currency conversion, recent/frequent ranking, and the optional blur extension are planned, not built.
+
+## Links
+
+- Website: https://keybeam.stepwise.studio/
+- Repository: https://github.com/Stepwise-Studio/keybeam
+- Releases: https://github.com/Stepwise-Studio/keybeam/releases
+- Licence: https://github.com/Stepwise-Studio/keybeam/blob/main/LICENSE

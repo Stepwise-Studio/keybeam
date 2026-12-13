@@ -1,0 +1,458 @@
+//! The launcher window: a centred, transparent GPUI window with a
+//! translucent rounded panel, a search input, and a results list.
+//! `render()` reads only in-memory state; matching happens in event
+//! handlers over the pre-scanned index.
+
+use crate::providers::{build_hits, execute, Act, Hit, Index};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+gpui_kit::actions!(keybeam, [CloseLauncher, SelectUp, SelectDown]);
+
+pub(crate) const MAX_ROWS: usize = 8;
+
+/// Window width in px (logical). Height adapts to content:
+/// the search row alone when the query is empty, then one row
+/// of results at a time up to `MAX_ROWS`, like Keybeam/Raycast.
+pub(crate) const WINDOW_W: f32 = 720.0;
+pub(crate) const HEADER_H: f32 = 56.0;
+pub(crate) const ROW_H: f32 = 52.0;
+const ROW_GAP: f32 = 2.0;
+const LIST_PAD_V: f32 = 12.0;
+const FOOTER_H: f32 = 34.0;
+
+/// GPUI on Wayland reserves this margin on every side for the
+/// window shadow; content inside it is clipped by the compositor
+/// to the visible rect. The panel must live inside the margin:
+/// window size = panel size + 2 * WINDOW_INSET in each axis.
+pub(crate) const WINDOW_INSET: f32 = 20.0;
+
+pub(crate) fn desired_height(query_empty: bool, visible_rows: usize) -> f32 {
+    let panel = if query_empty {
+        HEADER_H
+    } else {
+        let rows = visible_rows.max(1) as f32;
+        HEADER_H + LIST_PAD_V + rows * ROW_H + (rows - 1.0) * ROW_GAP + FOOTER_H
+    };
+    panel + 2.0 * WINDOW_INSET
+}
+
+fn fg() -> Hsla {
+    hsla(0.0, 0.0, 1.0, 0.94)
+}
+fn muted() -> Hsla {
+    hsla(0.0, 0.0, 1.0, 0.55)
+}
+fn faint() -> Hsla {
+    hsla(0.0, 0.0, 1.0, 0.38)
+}
+
+fn kind_icon(hit: &Hit) -> &'static str {
+    match &hit.act {
+        Act::Sys("dark") => "icons/moon.svg",
+        Act::Sys("lock") => "icons/lock.svg",
+        Act::Sys("poweroff") => "icons/power.svg",
+        Act::Sys("reboot") => "icons/rotate-ccw.svg",
+        Act::Sys("logout") => "icons/log-out.svg",
+        Act::Sys("wifi") => "icons/wifi.svg",
+        Act::Sys("bluetooth") => "icons/bluetooth.svg",
+        Act::Sys("screenshot") => "icons/camera.svg",
+        Act::Sys("terminal") => "icons/terminal.svg",
+        Act::Sys("settings") => "icons/settings.svg",
+        Act::Sys(_) => "icons/zap.svg",
+        Act::LaunchApp(_) => "icons/layout-grid.svg",
+        Act::OpenFile(_) => {
+            if hit.is_dir {
+                "icons/folder.svg"
+            } else {
+                "icons/file.svg"
+            }
+        }
+        Act::CopyText(_) => "icons/calculator.svg",
+        Act::OpenUrl(_) => "icons/globe.svg",
+    }
+}
+
+fn kind_tint(kind: &str) -> Hsla {
+    match kind {
+        "app" => hsla(0.58, 0.65, 0.72, 1.0),
+        "file" => hsla(0.11, 0.75, 0.66, 1.0),
+        "calc" => hsla(0.38, 0.55, 0.62, 1.0),
+        "web" => hsla(0.55, 0.70, 0.70, 1.0),
+        _ => hsla(0.0, 0.0, 0.95, 1.0),
+    }
+}
+
+fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
+    // Real app logo when the theme icon resolved and decoded.
+    if let Some(path) = &hit.icon {
+        if let Some(Some(image)) = cache.get(path) {
+            return div()
+                .size(px(36.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(image.clone()).size(px(28.0)).aspect_square())
+                .into_any_element();
+        }
+    }
+    let tint = kind_tint(hit.kind);
+    div()
+        .size(px(36.0))
+        .rounded_md()
+        .flex_shrink_0()
+        .bg(Hsla { a: 0.14, ..tint })
+        .border_1()
+        .border_color(Hsla { a: 0.22, ..tint })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            svg()
+                .path(kind_icon(hit).to_string())
+                .size(px(20.0))
+                .text_color(tint),
+        )
+        .into_any_element()
+}
+
+/// Decode a theme icon file once; format from the file magic.
+pub(crate) fn decode_icon(path: &PathBuf) -> Option<Arc<Image>> {
+    let bytes = std::fs::read(path).ok()?;
+    let head: String = bytes.iter().take(64).map(|b| *b as char).collect();
+    let format = if head.trim_start().starts_with('<') {
+        ImageFormat::Svg
+    } else {
+        ImageFormat::Png
+    };
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+pub struct LauncherView {
+    input: Entity<InputState>,
+    _input_sub: Subscription,
+    hits: Vec<Hit>,
+    selected: usize,
+    index: Arc<Index>,
+    shared_index: Arc<Mutex<Arc<Index>>>,
+    slot: Arc<Mutex<Option<AnyWindowHandle>>>,
+    icon_cache: HashMap<PathBuf, Option<Arc<Image>>>,
+    last_height: f32,
+    _poll: Option<Task<()>>,
+}
+
+impl LauncherView {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        shared_index: Arc<Mutex<Arc<Index>>>,
+        slot: Arc<Mutex<Option<AnyWindowHandle>>>,
+    ) -> Self {
+        let index = shared_index.lock().map(|g| g.clone()).unwrap_or_default();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search apps, files, actions, web…")
+        });
+        let hits = build_hits("", &index);
+        let input_sub = cx.subscribe_in(&input, &*window, |this: &mut Self, _, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::PressEnter { secondary: false, shift: false } => {
+                    this.activate_selected(window, cx)
+                }
+                _ => {
+                    this.rebuild(window, cx);
+                    cx.notify();
+                }
+            }
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+
+        let mut view = Self {
+            input,
+            _input_sub: input_sub,
+            hits,
+            selected: 0,
+            index,
+            shared_index,
+            slot,
+            icon_cache: HashMap::new(),
+            last_height: HEADER_H + 2.0 * WINDOW_INSET,
+            _poll: None,
+        };
+        view.ensure_icons();
+        // No resize here: the daemon opens the window at compact
+        // bounds already. Height changes happen in rebuild().
+        // Refresh when the background index scan lands.
+        let shared = view.shared_index.clone();
+        view._poll = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            let latest = shared.lock().map(|g| g.clone()).unwrap_or_default();
+            let changed = this
+                .update_in(cx, |this, window, cx| {
+                    if Arc::ptr_eq(&this.index, &latest) {
+                        false
+                    } else {
+                        this.index = latest;
+                        this.rebuild(window, cx);
+                        cx.notify();
+                        true
+                    }
+                })
+                .is_ok();
+            let _ = changed;
+        }));
+        view
+    }
+
+    fn rebuild(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.input.read(cx).value().to_string();
+        self.hits = build_hits(&q, &self.index);
+        self.selected = 0;
+        self.ensure_icons();
+        self.apply_height(window, cx);
+    }
+
+    /// Resize the window to fit the current content: search row
+    /// only on an empty query, header + rows + footer otherwise.
+    /// `Window::resize` keeps the origin, so the window grows
+    /// downward from its anchored top edge like Keybeam.
+    fn apply_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.input.read(cx).value().to_string();
+        let h = desired_height(q.trim().is_empty(), self.visible());
+        // Only resize on an actual change: redundant resizes on
+        // every index refresh risk losing the window on Wayland.
+        if (h - self.last_height).abs() < 0.5 {
+            return;
+        }
+        self.last_height = h;
+        window.resize(size(px(WINDOW_W + 2.0 * WINDOW_INSET), px(h)));
+    }
+
+    /// Decode theme icons for the currently shown app hits, once each.
+    fn ensure_icons(&mut self) {
+        for hit in &self.hits {
+            if let Some(path) = &hit.icon {
+                if !self.icon_cache.contains_key(path) {
+                    let decoded = decode_icon(path);
+                    self.icon_cache.insert(path.clone(), decoded);
+                }
+            }
+        }
+    }
+
+    fn visible(&self) -> usize {
+        self.hits.len().min(MAX_ROWS)
+    }
+
+    fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let n = self.hits.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.selected.min(n - 1) as i32;
+        self.selected = (cur + delta).rem_euclid(n as i32) as usize;
+        cx.notify();
+    }
+
+    fn close(&self, window: &mut Window) {
+        if let Ok(mut g) = self.slot.lock() {
+            *g = None;
+        }
+        window.remove_window();
+    }
+
+    fn activate(&self, hit: Hit, window: &mut Window) {
+        let act = hit.act.clone();
+        let index = self.index.clone();
+        self.close(window);
+        std::thread::spawn(move || execute(&act, &index));
+    }
+
+    fn activate_selected(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        let Some(hit) = self.hits.get(self.selected).cloned() else { return };
+        self.activate(hit, window);
+    }
+}
+
+impl Render for LauncherView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let visible = self.visible();
+        let total = self.hits.len();
+        let selected = if total == 0 { 0 } else { self.selected.min(total - 1) };
+        // Render a window of MAX_ROWS around the selection so all
+        // hits stay reachable by keyboard (providers returns up to 19).
+        let start = if total <= MAX_ROWS {
+            0
+        } else {
+            selected.saturating_sub(3).min(total - MAX_ROWS)
+        };
+
+        let query = self.input.read(cx).value().to_string();
+        let indexing = self.index.apps.is_empty() && self.index.files.is_empty();
+        let empty_text = if indexing && query.is_empty() {
+            "Indexing your apps and files…".to_string()
+        } else if query.is_empty() {
+            "Type to search apps, files, actions and the web".to_string()
+        } else {
+            format!("No results for “{query}”")
+        };
+
+        let mut rows = v_flex().gap(px(ROW_GAP)).px(px(8.0)).pt(px(6.0));
+        if self.hits.is_empty() {
+            rows = rows.child(
+                div()
+                    .h(px(ROW_H))
+                    .flex()
+                    .items_center()
+                    .px(px(12.0))
+                    .text_size(px(14.0))
+                    .text_color(muted())
+                    .child(empty_text),
+            );
+        }
+        for (vi, hit) in self.hits.iter().skip(start).take(MAX_ROWS).enumerate() {
+            let i = start + vi;
+            let is_sel = i == selected;
+            let hit = hit.clone();
+            let hit_click = hit.clone();
+            let row = h_flex()
+                .id(SharedString::from(format!("hit:{}:{}", hit.kind, hit.title)))
+                .h(px(ROW_H))
+                .items_center()
+                .gap(px(12.0))
+                .px(px(10.0))
+                .rounded_lg()
+                .cursor_pointer()
+                .when(is_sel, |r| {
+                    r.bg(Hsla { a: 0.10, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                        .border_1()
+                        .border_color(Hsla { a: 0.12, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                })
+                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, window, _| {
+                    this.selected = i;
+                    this.activate(hit_click.clone(), window);
+                }))
+                .on_hover(cx.listener(move |this, _, _, cx| {
+                    if this.selected != i {
+                        this.selected = i;
+                        cx.notify();
+                    }
+                }))
+                .child(tile(&hit, &self.icon_cache))
+                .child(
+                    v_flex()
+                        .gap(px(1.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .text_color(fg())
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(hit.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(muted())
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(hit.sub.clone()),
+                        ),
+                );
+            rows = rows.child(row);
+        }
+
+        let compact = query.trim().is_empty();
+
+        let header = h_flex()
+            .h(px(HEADER_H))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(16.0))
+            .when(!compact, |this| {
+                this.border_b_1()
+                    .border_color(Hsla { a: 0.08, ..hsla(0.0, 0.0, 1.0, 1.0) })
+            })
+            .child(
+                svg()
+                    .path("icons/search.svg".to_string())
+                    .size(px(20.0))
+                    .flex_shrink_0()
+                    .text_color(muted()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(HEADER_H))
+                    .flex()
+                    .items_center()
+                    .child(
+                        Input::new(&self.input)
+                            .appearance(false)
+                            .bordered(false)
+                            .py_0()
+                            .line_height(px(20.0))
+                            .h_full()
+                            .text_size(px(17.0)),
+                    ),
+            );
+
+        let mut panel = v_flex()
+            .size_full()
+            .rounded_2xl()
+            .border_1()
+            .border_color(Hsla { a: 0.12, ..hsla(0.0, 0.0, 1.0, 1.0) })
+            .bg(Hsla { a: 0.82, ..hsla(0.0, 0.0, 0.10, 1.0) })
+            .child(header);
+
+        if !compact {
+            // Exact-height rows area (no flex spacer): the panel
+            // height formula and the rendered content then agree
+            // exactly, so the footer can never be pushed out.
+            let n = visible.max(1) as f32;
+            let rows_h = 6.0 + n * ROW_H + (n - 1.0) * ROW_GAP + 6.0;
+            panel = panel
+                .child(div().h(px(rows_h)).flex_shrink_0().overflow_hidden().child(rows))
+                .child(
+                    h_flex()
+                        .h(px(FOOTER_H))
+                        .flex_shrink_0()
+                        .items_center()
+                        .px(px(16.0))
+                        .border_t_1()
+                        .border_color(Hsla { a: 0.08, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(faint())
+                                .child("↑↓ navigate   ↵ open   esc close"),
+                        ),
+                );
+        }
+
+        div()
+            .key_context("Keybeam")
+            .size_full()
+            .p(px(WINDOW_INSET))
+            .on_action(cx.listener(|this, _: &CloseLauncher, window, _| {
+                this.close(window);
+            }))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| {
+                this.move_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| {
+                this.move_selection(1, cx);
+            }))
+            .child(panel)
+    }
+}

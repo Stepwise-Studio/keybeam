@@ -1,0 +1,380 @@
+//! keybeam — a Keybeam/Raycast-style launcher for Ubuntu.
+//! Rust + GPUI (gpui-kit 0.13).
+//!
+//! One long-lived daemon process owns the window. `keybeam toggle`
+//! (bound to Alt+Space through GNOME custom keybindings) asks the
+//! daemon over a Unix socket to show or hide the centred transparent
+//! launcher window. The app index is scanned once on a worker thread.
+
+mod providers;
+mod view;
+
+use gpui_kit::*;
+use providers::{scan_index, Index};
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+use view::{CloseLauncher, LauncherView, SelectDown, SelectUp};
+
+#[derive(Debug)]
+enum DaemonMsg {
+    Toggle,
+    Quit,
+}
+
+fn socket_path() -> PathBuf {
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(dir).join("keybeam.sock")
+}
+
+fn send_cmd(cmd: &str) -> bool {
+    let Ok(mut s) = UnixStream::connect(socket_path()) else { return false };
+    if s.write_all(format!("{cmd}\n").as_bytes()).is_err() {
+        return false;
+    }
+    if cmd == "ping" {
+        let mut buf = [0u8; 16];
+        return s.read(&mut buf).map(|n| n > 0).unwrap_or(false);
+    }
+    true
+}
+
+fn serve_socket(tx: mpsc::Sender<DaemonMsg>) {
+    let path = socket_path();
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("keybeam: cannot bind {}: {e}", path.display());
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let mut chunk = [0u8; 64];
+                loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                            if buf.contains('\n') {
+                                break;
+                            }
+                        }
+                    }
+                }
+                match buf.trim() {
+                    "toggle" => {
+                        let _ = tx.send(DaemonMsg::Toggle);
+                    }
+                    "quit" => {
+                        let _ = tx.send(DaemonMsg::Quit);
+                    }
+                    "ping" => {
+                        let _ = s.write_all(b"pong\n");
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+}
+
+fn spawn_daemon(show: bool) -> bool {
+    use std::os::unix::process::CommandExt;
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon");
+    if show {
+        cmd.arg("--show");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    cmd.spawn().is_ok()
+}
+
+/// `keybeam toggle`: show if hidden, hide if showing. Starts the
+/// daemon (with the window open) when it is not running yet.
+fn toggle_client() {
+    if send_cmd("toggle") {
+        return;
+    }
+    if spawn_daemon(true) {
+        // The daemon opens its window on start; give it a moment,
+        // then a toggle would close it again, so do not send one.
+        return;
+    }
+    eprintln!("keybeam: failed to start daemon");
+}
+
+async fn toggle_window(
+    cx: &mut AsyncApp,
+    slot: &Arc<Mutex<Option<AnyWindowHandle>>>,
+    shared_index: &Arc<Mutex<Arc<Index>>>,
+) {
+    let existing = slot.lock().ok().and_then(|g| *g);
+    if let Some(handle) = existing {
+        let closed = cx.update(|cx| {
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .is_ok()
+        });
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+        if closed {
+            return;
+        }
+        // Stale handle from a window closed by the window manager:
+        // fall through and open a fresh one.
+    }
+
+    let shared = shared_index.clone();
+    let slot2 = slot.clone();
+    let task = cx.update(|cx| {
+        let mut options = WindowOptions::default();
+        options.titlebar = None;
+        options.window_background = WindowBackgroundAppearance::Transparent;
+        options.window_decorations = Some(WindowDecorations::Client);
+        options.is_resizable = false;
+        options.is_minimizable = false;
+        options.focus = true;
+        options.show = true;
+        options.app_id = Some("keybeam".into());
+        // Open compact (search row only). Anchor the top edge near
+        // 35% of screen height (Keybeam/Raycast placement) by
+        // offsetting down from where a centred 600px window would
+        // start, so later resizes grow downward. Resizing during
+        // window construction fights the first Wayland configure,
+        // so the compact size goes in the initial bounds instead.
+        let win_w = view::WINDOW_W + 2.0 * view::WINDOW_INSET;
+        let anchored = Bounds::centered(None, size(px(win_w), px(600.0)), cx);
+        let bounds = Bounds {
+            origin: point(anchored.origin.x, anchored.origin.y + px(120.0)),
+            size: size(px(win_w), px(view::HEADER_H + 2.0 * view::WINDOW_INSET)),
+        };
+        options.window_bounds = Some(WindowBounds::Windowed(bounds));
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| LauncherView::new(window, cx, shared, slot2))
+        })
+    });
+    if let Ok((handle, _view)) = task.await {
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(handle);
+        }
+    }
+}
+
+fn run_daemon(show_on_start: bool) {
+    if send_cmd("ping") {
+        eprintln!("keybeam: daemon already running");
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<DaemonMsg>();
+    serve_socket(tx.clone());
+    if show_on_start {
+        let _ = tx.send(DaemonMsg::Toggle);
+    }
+
+    let shared_index: Arc<Mutex<Arc<Index>>> =
+        Arc::new(Mutex::new(Arc::new(Index::default())));
+    {
+        let shared = shared_index.clone();
+        let (itx, irx) = mpsc::channel::<Index>();
+        scan_index(itx);
+        std::thread::spawn(move || {
+            if let Ok(idx) = irx.recv() {
+                if let Ok(mut g) = shared.lock() {
+                    *g = Arc::new(idx);
+                }
+            }
+        });
+    }
+
+    let slot: Arc<Mutex<Option<AnyWindowHandle>>> = Arc::new(Mutex::new(None));
+    let rx = Arc::new(Mutex::new(rx));
+
+    gpui_kit::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(
+                gpui_kit::component::ThemeMode::Dark,
+                None,
+                cx,
+            );
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.font_family = "SF Pro".into();
+                theme.mono_font_family = "SF Mono".into();
+                theme.window_radius = px(16.0);
+            });
+            cx.bind_keys([
+                KeyBinding::new("escape", CloseLauncher, Some("Keybeam")),
+                KeyBinding::new("up", SelectUp, Some("Keybeam")),
+                KeyBinding::new("down", SelectDown, Some("Keybeam")),
+                // The Input element owns a deeper "Input" key context
+                // and swallows up/down for caret movement without
+                // propagating, so the Keybeam-context bindings never
+                // fire while typing. Rebind in the Input context too:
+                // depth-first dispatch then resolves these first.
+                KeyBinding::new("up", SelectUp, Some("Input")),
+                KeyBinding::new("down", SelectDown, Some("Input")),
+            ]);
+            let slot2 = slot.clone();
+            let shared2 = shared_index.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                let msgs: Vec<DaemonMsg> = {
+                    let Ok(g) = rx.lock() else { continue };
+                    let mut v = Vec::new();
+                    while let Ok(m) = g.try_recv() {
+                        v.push(m);
+                    }
+                    v
+                };
+                for m in msgs {
+                    match m {
+                        DaemonMsg::Toggle => {
+                            toggle_window(cx, &slot2, &shared2).await;
+                        }
+                        DaemonMsg::Quit => {
+                            cx.update(|cx| cx.quit());
+                            return;
+                        }
+                    }
+                }
+            })
+            .detach();
+        });
+}
+
+// ------------------------------------------------------------ hotkey bind
+
+const BIND_PATH: &str =
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/keybeam/";
+
+fn gsettings(args: &[&str]) -> String {
+    Command::new("gsettings")
+        .args(args)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+fn bind_hotkey() {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "keybeam".into());
+    let current = gsettings(&[
+        "get",
+        "org.gnome.settings-daemon.plugins.media-keys",
+        "custom-keybindings",
+    ]);
+    let mut paths: Vec<&str> = current
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|s| s.trim().trim_matches('\''))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !paths.contains(&BIND_PATH) {
+        paths.push(BIND_PATH);
+    }
+    let list = format!(
+        "[{}]",
+        paths
+            .iter()
+            .map(|p| format!("'{p}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    gsettings(&[
+        "set",
+        "org.gnome.settings-daemon.plugins.media-keys",
+        "custom-keybindings",
+        &list,
+    ]);
+    let base = format!("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{BIND_PATH}");
+    gsettings(&["set", &base, "name", "Keybeam"]);
+    gsettings(&["set", &base, "command", &format!("{exe} toggle")]);
+    gsettings(&["set", &base, "binding", "<Alt>space"]);
+    println!("Bound Alt+Space to: {exe} toggle");
+    println!("Undo with: keybeam unbind");
+}
+
+fn unbind_hotkey() {
+    let current = gsettings(&[
+        "get",
+        "org.gnome.settings-daemon.plugins.media-keys",
+        "custom-keybindings",
+    ]);
+    let paths: Vec<&str> = current
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|s| s.trim().trim_matches('\''))
+        .filter(|s| !s.is_empty() && *s != BIND_PATH)
+        .collect();
+    let list = format!(
+        "[{}]",
+        paths
+            .iter()
+            .map(|p| format!("'{p}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    gsettings(&[
+        "set",
+        "org.gnome.settings-daemon.plugins.media-keys",
+        "custom-keybindings",
+        &list,
+    ]);
+    println!("Removed the Alt+Space binding.");
+}
+
+fn print_help() {
+    println!(
+        "keybeam — Keybeam-style launcher for Ubuntu\n\n\
+         Usage:\n  \
+         keybeam toggle   Show or hide the launcher (bind to Alt+Space)\n  \
+         keybeam daemon   Run the background daemon (--show opens it)\n  \
+         keybeam quit     Stop the daemon\n  \
+         keybeam bind     Bind Alt+Space in GNOME settings\n  \
+         keybeam unbind   Remove the Alt+Space binding"
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        None | Some("toggle") => toggle_client(),
+        Some("daemon") => run_daemon(args.iter().any(|a| a == "--show")),
+        Some("quit") => {
+            if !send_cmd("quit") {
+                eprintln!("keybeam: daemon is not running");
+            }
+        }
+        Some("bind") => bind_hotkey(),
+        Some("unbind") => unbind_hotkey(),
+        Some("--help" | "-h" | "help") => print_help(),
+        Some(other) => {
+            eprintln!("keybeam: unknown command '{other}'\n");
+            print_help();
+            std::process::exit(2);
+        }
+    }
+}

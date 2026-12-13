@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Keybeam
+GenericName=Application Launcher
+Comment=Spotlight-style launcher for Ubuntu. Press Alt+Space, type, Enter.
+Exec=keybeam toggle
+Icon=keybeam
+Terminal=false
+Categories=Utility;System;
+Keywords=launcher;search;spotlight;raycast;apps;files;
+StartupNotify=false
+StartupWMClass=keybeam

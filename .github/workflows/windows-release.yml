@@ -1,0 +1,127 @@
+# PHASE 2 (not part of the Linux v0.1.0 release): the Windows port
+# (named-pipe IPC, RegisterHotKey, Start Menu scanning, icon extraction)
+# is not implemented yet. This workflow is a discovery scaffold; dispatch
+# it manually to learn what breaks. It is excluded from tag releases.
+name: Release Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      # NOTE: fails until blockers B1 (Unix sockets / CommandExt) and
+      # B5 (Linux-only icon tests in providers.rs) are cfg-gated.
+      - name: Test
+        run: cargo test --release
+
+      - name: Build release binary
+        run: cargo build --release
+
+      # Version from Cargo.toml, mirroring scripts/package-release.sh
+      # in OpenDialogue (sed extraction of the first version line).
+      - name: Determine version and stage portable layout
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $version = $line.Matches[0].Groups[1].Value
+          if (-not $version) { throw "could not read version from Cargo.toml" }
+          "SPOTLIGHT_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          # MSI ProductVersion must be numeric x.y.z: strip any
+          # -prerelease/+build suffix from the Cargo version.
+          $msiVersion = ($version -split '[-+]')[0]
+          "SPOTLIGHT_MSI_VERSION=$msiVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          $stage = "dist/keybeam-$version-windows-x86_64/portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/keybeam.exe" "$stage/keybeam.exe"
+          Copy-Item "README.md" "$stage/README.md"
+          # TODO once a LICENSE file exists (blocker B6):
+          # Copy-Item "LICENSE" "$stage/LICENSE"
+          Write-Host "Staged keybeam $version (MSI version $msiVersion)"
+
+      - name: Portable zip + SHA-256 sidecar
+        shell: pwsh
+        run: |
+          $name = "keybeam-$env:SPOTLIGHT_VERSION-windows-x86_64"
+          Compress-Archive -Path "dist/$name/portable" -DestinationPath "dist/$name.zip" -CompressionLevel Optimal
+          # sha256sum-compatible sidecar: "<hash>  <filename>"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -FilePath "dist/$name.zip.sha256" -Encoding ascii -NoNewline
+          Write-Host "$hash  dist/$name.zip"
+
+      # --- Optional MSI (blocker B6) ---------------------------------
+      # Runs only once packaging/windows/keybeam.wxs and an .ico
+      # exist in the repo. Remove the `if:` guard when they land so a
+      # tag release cannot silently ship without an MSI.
+      - name: Install WiX Toolset
+        if: hashFiles('packaging/windows/keybeam.wxs') != ''
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix
+          wix extension add WixToolset.UI.wixext
+
+      - name: Build MSI with WiX
+        if: hashFiles('packaging/windows/keybeam.wxs') != ''
+        shell: pwsh
+        run: |
+          $name = "keybeam-$env:SPOTLIGHT_VERSION-windows-x86_64"
+          $stage = "dist/$name/portable"
+          New-Item -ItemType Directory -Force -Path "dist/msi-staging" | Out-Null
+          Copy-Item "$stage/*" "dist/msi-staging/" -Recurse
+          wix build packaging/windows/keybeam.wxs `
+            -ext WixToolset.UI.wixext `
+            -d Version=$env:SPOTLIGHT_MSI_VERSION `
+            -d StagingDir=dist/msi-staging `
+            -o "dist/$name.msi"
+          $hash = (Get-FileHash "dist/$name.msi" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.msi" | Out-File -FilePath "dist/$name.msi.sha256" -Encoding ascii -NoNewline
+          Write-Host "$hash  dist/$name.msi"
+
+      # --- Code signing: LATER STEP, intentionally absent ------------
+      # Unsigned artifacts trigger SmartScreen (see section 6).
+      # When a certificate exists, sign keybeam.exe BEFORE the zip
+      # step and the .msi AFTER the WiX step, then recompute checksums
+      # (signing changes the bytes). Sketch with signtool from the
+      # Windows SDK (preinstalled on windows-latest):
+      #   signtool sign /fd SHA256 /tr http://timestamp.digicert.com
+      #     /td SHA256 /a dist/.../portable/keybeam.exe
+      #   signtool sign /fd SHA256 /tr http://timestamp.digicert.com
+      #     /td SHA256 /a dist/keybeam-<version>-windows-x86_64.msi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: keybeam-windows-x86_64
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+            dist/*.msi
+            dist/*.msi.sha256
+          if-no-files-found: error
+
+      # Same publish pattern as OpenDialogue release.yml lines 51-58.
+      # On workflow_dispatch (non-tag) this step is skipped and the
+      # artifacts are only available from the run page.
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.zip.sha256
+            dist/*.msi
+            dist/*.msi.sha256
+          fail_on_unmatched_files: true

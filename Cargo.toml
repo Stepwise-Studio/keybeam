@@ -1,0 +1,12 @@
+[package]
+name = "keybeam"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Keybeam - a Spotlight-style launcher for Ubuntu. Rust + GPUI."
+
+[dependencies]
+gpui-kit = "0.13"
+
+[profile.dev]
+debug = 1
