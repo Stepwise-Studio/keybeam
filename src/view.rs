@@ -224,6 +224,8 @@ fn kind_tint(kind: &str) -> Hsla {
         "file" => hsla(0.11, 0.75, 0.66, 1.0),
         "calc" => hsla(0.38, 0.55, 0.62, 1.0),
         "web" => hsla(0.55, 0.70, 0.70, 1.0),
+        "emoji" => hsla(0.09, 0.75, 0.62, 1.0),
+        "clip" => hsla(0.75, 0.35, 0.65, 1.0),
         _ => hsla(0.0, 0.0, 0.95, 1.0),
     }
 }
@@ -256,6 +258,19 @@ fn section_icon(kind: &str) -> &'static str {
 }
 
 fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
+    // Emoji hits render the glyph itself in the tile.
+    if hit.kind == "emoji" {
+        if let Act::CopyText(glyph) = &hit.act {
+            return div()
+                .size(px(36.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().text_size(px(24.0)).child(glyph.clone()))
+                .into_any_element();
+        }
+    }
     // Image preview thumbnail fills the tile when decoded.
     if let Some(path) = &hit.thumb {
         if let Some(Some(image)) = cache.get(path) {

@@ -774,9 +774,124 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// One fully-qualified emoji row from the vendored Unicode 18
+/// dataset (assets/emoji.tsv: emoji, short name, CLDR keywords).
+/// Licence: Unicode License V3 (assets/UNICODE-LICENSE.txt).
+pub struct EmojiEntry {
+    pub emoji: &'static str,
+    pub name: &'static str,
+    name_lc: String,
+    kw_lc: String,
+    has_tone: bool,
+}
+
+static EMOJI_TSV: &str = include_str!("../assets/emoji.tsv");
+
+fn emoji_entries() -> &'static [EmojiEntry] {
+    static ENTRIES: std::sync::OnceLock<Vec<EmojiEntry>> = std::sync::OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        EMOJI_TSV
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split('\t');
+                let emoji = parts.next()?;
+                let name = parts.next()?;
+                let kw = parts.next().unwrap_or("");
+                Some(EmojiEntry {
+                    emoji,
+                    name,
+                    name_lc: name.to_lowercase(),
+                    kw_lc: kw.to_lowercase(),
+                    has_tone: emoji
+                        .chars()
+                        .any(|c| ('\u{1f3fb}'..='\u{1f3ff}').contains(&c)),
+                })
+            })
+            .collect()
+    })
+}
+
+/// Popular first page for a bare `emoji ` prefix (pill click).
+const EMOJI_POPULAR: &[&str] = &[
+    "face with tears of joy",
+    "smiling face with heart-eyes",
+    "grinning face",
+    "beating heart",
+    "thumbs up",
+    "fire",
+    "party popper",
+    "smiling face with sunglasses",
+    "red heart",
+    "thinking face",
+    "clapping hands sign",
+    "folded hands",
+];
+
+fn emoji_hit(e: &EmojiEntry, ranges: Vec<(usize, usize)>) -> Hit {
+    let mut hit = Hit::new(
+        e.name.to_string(),
+        "Enter copies the emoji".into(),
+        "emoji",
+        Act::CopyText(e.emoji.to_string()),
+    );
+    hit.title_matches = ranges;
+    hit
+}
+
+/// Emoji search: every whitespace token must substring-match the
+/// short name or a CLDR keyword. Ranked by the tiered name score,
+/// toneless forms first on ties so skin-tone variants do not
+/// flood the top rows. An empty query returns the popular page.
+pub fn emoji_search(query: &str, limit: usize) -> Vec<Hit> {
+    let entries = emoji_entries();
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        let mut out = Vec::new();
+        for name in EMOJI_POPULAR {
+            if let Some(e) = entries.iter().find(|e| e.name == *name) {
+                out.push(emoji_hit(e, Vec::new()));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    let mut scored: Vec<(i32, bool, &EmojiEntry, Vec<(usize, usize)>)> = Vec::new();
+    for e in entries {
+        if !tokens
+            .iter()
+            .all(|t| e.name_lc.contains(t) || e.kw_lc.contains(t))
+        {
+            continue;
+        }
+        let (score, ranges) = match_score(&q, e.name).unwrap_or((400, Vec::new()));
+        scored.push((score, e.has_tone, e, ranges));
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.name.cmp(b.2.name))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, e, ranges)| emoji_hit(e, ranges))
+        .collect()
+}
+
 pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
     let q = query.trim();
     let mut hits: Vec<Hit> = Vec::new();
+
+    // Emoji mode: `emoji …` returns only emoji hits.
+    if let Some(rest) = q.strip_prefix("emoji ") {
+        return emoji_search(rest, 8);
+    }
+    if q == "emoji" {
+        return emoji_search("", 8);
+    }
 
     // Web prefixes: g …, yt …, gh …
     for (prefix, label, base) in [
@@ -907,11 +1022,17 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
         sys_hits.push(sys_hit(a, ranges));
     }
 
-    // Section order: Applications, Files, Calculator, Actions, Web.
+    // Section order: Applications, Files, Calculator, Emoji,
+    // Actions, Web.
     hits.extend(app_hits);
     hits.extend(file_hits);
     if let Some(c) = calc_hit {
         hits.push(c);
+    }
+    // Always-on emoji suggestions for multi-character queries,
+    // capped at 3 so they never crowd out apps/files.
+    if q.chars().count() >= 2 {
+        hits.extend(emoji_search(q, 3));
     }
     hits.extend(sys_hits);
     let mut web_hit = Hit::new(
@@ -1328,6 +1449,34 @@ mod tests {
         let hits = build_hits("g rust gpui", &idx);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].kind, "web");
+    }
+
+    #[test]
+    fn emoji_search_by_name_and_keyword() {
+        let by_name = emoji_search("grinning face", 3);
+        assert!(!by_name.is_empty());
+        assert_eq!(by_name[0].kind, "emoji");
+        assert!(by_name[0].title.contains("grinning"));
+        // Keyword-only hit: CLDR keyword "lol" is not in the name.
+        let by_kw = emoji_search("lol", 5);
+        assert!(
+            by_kw.iter().any(|h| h.title.contains("tears of joy")),
+            "lol should find face with tears of joy"
+        );
+        // Prefix mode returns only emoji hits.
+        let hits = build_hits("emoji grin", &Index::default());
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|h| h.kind == "emoji"));
+        // Skin-tone variants must not lead on ties.
+        let hand = emoji_search("hand", 3);
+        if let Some(first) = hand.first() {
+            if let Act::CopyText(g) = &first.act {
+                assert!(
+                    !g.chars().any(|c| ('\u{1f3fb}'..='\u{1f3ff}').contains(&c)),
+                    "toneless form should rank first, got {g}"
+                );
+            }
+        }
     }
 
     #[test]
