@@ -619,14 +619,14 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
         return hits;
     }
 
-    if let Some(r) = calc(q) {
-        hits.push(Hit::new(
+    let calc_hit = calc(q).map(|r| {
+        Hit::new(
             r.clone(),
             "Calculator — Enter copies the result".into(),
             "calc",
             Act::CopyText(r),
-        ));
-    }
+        )
+    });
 
     let mut apps: Vec<(i32, usize)> = index
         .apps
@@ -639,8 +639,9 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
         })
         .collect();
     apps.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut app_hits: Vec<Hit> = Vec::new();
     for (_, i) in apps.into_iter().take(6) {
-        hits.push(app_hit(i, &index.apps[i], index));
+        app_hits.push(app_hit(i, &index.apps[i], index));
     }
 
     let mut files: Vec<(i32, usize)> = index
@@ -656,6 +657,7 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
         })
         .collect();
     files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut file_hits: Vec<Hit> = Vec::new();
     for (_, i) in files.into_iter().take(6) {
         let f = &index.files[i];
         let mut hit = Hit::new(
@@ -665,7 +667,7 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
             Act::OpenFile(i),
         );
         hit.is_dir = f.is_dir;
-        hits.push(hit);
+        file_hits.push(hit);
     }
 
     let mut sys: Vec<(i32, &SysAction)> = SYS_ACTIONS
@@ -677,10 +679,18 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
         })
         .collect();
     sys.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut sys_hits: Vec<Hit> = Vec::new();
     for (_, a) in sys.into_iter().take(5) {
-        hits.push(sys_hit(a));
+        sys_hits.push(sys_hit(a));
     }
 
+    // Section order: Applications, Files, Calculator, Actions, Web.
+    hits.extend(app_hits);
+    hits.extend(file_hits);
+    if let Some(c) = calc_hit {
+        hits.push(c);
+    }
+    hits.extend(sys_hits);
     hits.push(Hit::new(
         format!("Search the web for “{q}”"),
         "Google — opens in your default browser".into(),
@@ -942,14 +952,17 @@ mod tests {
 
     #[test]
     fn desired_height_cases() {
-        use crate::view::{desired_height, HEADER_H, ROW_H};
+        use crate::view::{desired_height, HEADER_H, ROW_H, SECTION_H};
         // Empty query: search row only.
-        assert_eq!(desired_height(true, 0), HEADER_H + 40.0);
+        assert_eq!(desired_height(true, 0, 0), HEADER_H + 40.0);
         // Each result row adds exactly one row height (+gap).
-        let one = desired_height(false, 1);
-        let two = desired_height(false, 2);
+        let one = desired_height(false, 1, 0);
+        let two = desired_height(false, 2, 0);
         assert!((two - one - (ROW_H + 2.0)).abs() < 0.01);
-        assert!(desired_height(false, 8) > desired_height(false, 3));
+        assert!(desired_height(false, 8, 0) > desired_height(false, 3, 0));
+        // Each section header adds its height plus one gap.
+        let with_section = desired_height(false, 2, 1);
+        assert!((with_section - two - (SECTION_H + 2.0)).abs() < 0.01);
     }
 
     #[test]

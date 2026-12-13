@@ -3770,6 +3770,9 @@ name = "keybeam"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "image",
+ "resvg",
+ "tiny-skia",
 ]
 
 [[package]]

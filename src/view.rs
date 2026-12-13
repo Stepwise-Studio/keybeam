@@ -23,6 +23,8 @@ pub(crate) const MAX_ROWS: usize = 8;
 pub(crate) const WINDOW_W: f32 = 720.0;
 pub(crate) const HEADER_H: f32 = 56.0;
 pub(crate) const ROW_H: f32 = 52.0;
+/// Height of a section header row (Applications, Files, …).
+pub(crate) const SECTION_H: f32 = 30.0;
 const ROW_GAP: f32 = 2.0;
 const LIST_PAD_V: f32 = 12.0;
 const FOOTER_H: f32 = 34.0;
@@ -43,17 +45,27 @@ pub(crate) const WINDOW_INSET: f32 = 20.0;
 /// area remains.
 pub(crate) const SPAWN_EXTRA_H: f32 = 220.0;
 
-pub(crate) fn panel_height(query_empty: bool, visible_rows: usize) -> f32 {
+/// Height of the scrollable results area: rows plus section
+/// headers, with one gap between every element.
+pub(crate) fn rows_area_height(visible_rows: usize, sections: usize) -> f32 {
+    let rows = visible_rows.max(1) as f32;
+    let elements = rows + sections as f32;
+    LIST_PAD_V
+        + rows * ROW_H
+        + sections as f32 * SECTION_H
+        + (elements - 1.0).max(0.0) * ROW_GAP
+}
+
+pub(crate) fn panel_height(query_empty: bool, visible_rows: usize, sections: usize) -> f32 {
     if query_empty {
         HEADER_H
     } else {
-        let rows = visible_rows.max(1) as f32;
-        HEADER_H + LIST_PAD_V + rows * ROW_H + (rows - 1.0) * ROW_GAP + FOOTER_H
+        HEADER_H + rows_area_height(visible_rows, sections) + FOOTER_H
     }
 }
 
-pub(crate) fn desired_height(query_empty: bool, visible_rows: usize) -> f32 {
-    panel_height(query_empty, visible_rows) + 2.0 * WINDOW_INSET
+pub(crate) fn desired_height(query_empty: bool, visible_rows: usize, sections: usize) -> f32 {
+    panel_height(query_empty, visible_rows, sections) + 2.0 * WINDOW_INSET
 }
 
 fn fg() -> Hsla {
@@ -102,6 +114,18 @@ fn kind_tint(kind: &str) -> Hsla {
     }
 }
 
+/// Section heading for a hit kind, in display order:
+/// Applications, Files & Folders, Calculator, Actions, Web Search.
+fn section_label(kind: &str) -> &'static str {
+    match kind {
+        "app" => "Applications",
+        "file" => "Files & Folders",
+        "calc" => "Calculator",
+        "sys" => "Actions",
+        _ => "Web Search",
+    }
+}
+
 fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
     // Real app logo when the theme icon resolved and decoded.
     if let Some(path) = &hit.icon {
@@ -136,16 +160,66 @@ fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
         .into_any_element()
 }
 
-/// Decode a theme icon file once; format from the file magic.
+/// Icons are pre-rasterised into a square 96x96 PNG canvas with
+/// the source aspect preserved (centred, transparent padding).
+/// Handing GPUI the raw SVG/PNG lets its image sizing stretch
+/// non-square sources into the tile box, which warped logos.
 pub(crate) fn decode_icon(path: &PathBuf) -> Option<Arc<Image>> {
     let bytes = std::fs::read(path).ok()?;
     let head: String = bytes.iter().take(64).map(|b| *b as char).collect();
-    let format = if head.trim_start().starts_with('<') {
-        ImageFormat::Svg
+    let png = if head.trim_start().starts_with('<') {
+        rasterize_svg(&bytes)?
     } else {
-        ImageFormat::Png
+        normalize_raster(&bytes)?
     };
-    Some(Arc::new(Image::from_bytes(format, bytes)))
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+}
+
+const ICON_CANVAS: u32 = 96;
+
+fn encode_png(buf: image::RgbaImage) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(buf)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+fn rasterize_svg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
+    let size = tree.size();
+    let (sw, sh) = (size.width(), size.height());
+    if !(sw > 0.0 && sh > 0.0) {
+        return None;
+    }
+    let scale = (ICON_CANVAS as f32 / sw).min(ICON_CANVAS as f32 / sh);
+    let w = (sw * scale).round().max(1.0);
+    let h = (sh * scale).round().max(1.0);
+    let mut pixmap = tiny_skia::Pixmap::new(ICON_CANVAS, ICON_CANVAS)?;
+    let tx = resvg::usvg::Transform::from_scale(scale, scale)
+        .post_translate((ICON_CANVAS as f32 - w) / 2.0, (ICON_CANVAS as f32 - h) / 2.0);
+    resvg::render(&tree, tx, &mut pixmap.as_mut());
+    encode_png(image::RgbaImage::from_raw(ICON_CANVAS, ICON_CANVAS, pixmap.data().to_vec())?)
+}
+
+fn normalize_raster(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (sw, sh) = (img.width(), img.height());
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let scale = (ICON_CANVAS as f32 / sw as f32).min(ICON_CANVAS as f32 / sh as f32);
+    let w = ((sw as f32 * scale).round() as u32).max(1);
+    let h = ((sh as f32 * scale).round() as u32).max(1);
+    let resized = image::imageops::resize(&img, w, h, image::imageops::FilterType::Lanczos3);
+    let mut canvas = image::RgbaImage::new(ICON_CANVAS, ICON_CANVAS);
+    image::imageops::overlay(
+        &mut canvas,
+        &resized,
+        ((ICON_CANVAS - w) / 2) as i64,
+        ((ICON_CANVAS - h) / 2) as i64,
+    );
+    encode_png(canvas)
 }
 
 pub struct LauncherView {
@@ -222,7 +296,7 @@ impl LauncherView {
                         if empty {
                             window.resize(size(
                                 px(WINDOW_W + 2.0 * WINDOW_INSET),
-                                px(desired_height(true, 0)),
+                                px(desired_height(true, 0, 0)),
                             ));
                         }
                     }
@@ -249,13 +323,51 @@ impl LauncherView {
         self.apply_height(window, cx);
     }
 
+    /// First rendered hit index for the current selection.
+    fn window_start(&self) -> usize {
+        let total = self.hits.len();
+        if total <= MAX_ROWS {
+            0
+        } else {
+            self.selected
+                .min(total - 1)
+                .saturating_sub(3)
+                .min(total - MAX_ROWS)
+        }
+    }
+
+    /// (panel height, results-area height) for the hits window
+    /// that render() will draw right now, section headers included.
+    fn layout_metrics(&self, cx: &Context<Self>) -> (f32, f32) {
+        let q = self.input.read(cx).value().to_string();
+        if q.trim().is_empty() {
+            return (HEADER_H, 0.0);
+        }
+        let start = self.window_start();
+        let mut sections = 0usize;
+        let mut prev: Option<&'static str> = None;
+        let mut rows = 0usize;
+        for hit in self.hits.iter().skip(start).take(MAX_ROWS) {
+            let label = section_label(&hit.kind);
+            if prev != Some(label) {
+                sections += 1;
+                prev = Some(label);
+            }
+            rows += 1;
+        }
+        (
+            panel_height(false, rows, sections),
+            rows_area_height(rows, sections),
+        )
+    }
+
     /// Resize the window to fit the current content: search row
     /// only on an empty query, header + rows + footer otherwise.
     /// `Window::resize` keeps the origin, so the window grows
     /// downward from its anchored top edge like Keybeam.
     fn apply_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let q = self.input.read(cx).value().to_string();
-        let h = desired_height(q.trim().is_empty(), self.visible());
+        let (panel_h, _) = self.layout_metrics(cx);
+        let h = panel_h + 2.0 * WINDOW_INSET;
         // Only resize on an actual change: redundant resizes on
         // every index refresh risk losing the window on Wayland.
         if (h - self.last_height).abs() < 0.5 {
@@ -281,13 +393,15 @@ impl LauncherView {
         self.hits.len().min(MAX_ROWS)
     }
 
-    fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
+    fn move_selection(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
         let n = self.hits.len();
         if n == 0 {
             return;
         }
         let cur = self.selected.min(n - 1) as i32;
         self.selected = (cur + delta).rem_euclid(n as i32) as usize;
+        // The visible window may gain or lose a section header.
+        self.apply_height(window, cx);
         cx.notify();
     }
 
@@ -313,16 +427,11 @@ impl LauncherView {
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let visible = self.visible();
         let total = self.hits.len();
         let selected = if total == 0 { 0 } else { self.selected.min(total - 1) };
         // Render a window of MAX_ROWS around the selection so all
         // hits stay reachable by keyboard (providers returns up to 19).
-        let start = if total <= MAX_ROWS {
-            0
-        } else {
-            selected.saturating_sub(3).min(total - MAX_ROWS)
-        };
+        let start = self.window_start();
 
         let query = self.input.read(cx).value().to_string();
         let indexing = self.index.apps.is_empty() && self.index.files.is_empty();
@@ -347,10 +456,28 @@ impl Render for LauncherView {
                     .child(empty_text),
             );
         }
+        let mut prev_label: Option<&'static str> = None;
         for (vi, hit) in self.hits.iter().skip(start).take(MAX_ROWS).enumerate() {
             let i = start + vi;
             let is_sel = i == selected;
             let hit = hit.clone();
+            let label = section_label(&hit.kind);
+            if prev_label != Some(label) {
+                prev_label = Some(label);
+                rows = rows.child(
+                    div()
+                        .h(px(SECTION_H))
+                        .flex()
+                        .items_center()
+                        .px(px(12.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(faint())
+                                .child(label.to_uppercase()),
+                        ),
+                );
+            }
             let hit_click = hit.clone();
             let row = h_flex()
                 .id(SharedString::from(format!("hit:{}:{}", hit.kind, hit.title)))
@@ -369,9 +496,10 @@ impl Render for LauncherView {
                     this.selected = i;
                     this.activate(hit_click.clone(), window);
                 }))
-                .on_hover(cx.listener(move |this, _, _, cx| {
+                .on_hover(cx.listener(move |this, _, window, cx| {
                     if this.selected != i {
                         this.selected = i;
+                        this.apply_height(window, cx);
                         cx.notify();
                     }
                 }))
@@ -446,9 +574,10 @@ impl Render for LauncherView {
                     ),
             );
 
+        let (panel_h, rows_h) = self.layout_metrics(cx);
         let mut panel = v_flex()
             .w(px(WINDOW_W))
-            .h(px(panel_height(compact, visible)))
+            .h(px(panel_h))
             .rounded_2xl()
             .border_1()
             .border_color(Hsla { a: 0.12, ..hsla(0.0, 0.0, 1.0, 1.0) })
@@ -459,8 +588,7 @@ impl Render for LauncherView {
             // Exact-height rows area (no flex spacer): the panel
             // height formula and the rendered content then agree
             // exactly, so the footer can never be pushed out.
-            let n = visible.max(1) as f32;
-            let rows_h = 6.0 + n * ROW_H + (n - 1.0) * ROW_GAP + 6.0;
+            let rows_h = rows_h;
             panel = panel
                 .child(div().h(px(rows_h)).flex_shrink_0().overflow_hidden().child(rows))
                 .child(
@@ -486,11 +614,11 @@ impl Render for LauncherView {
             .on_action(cx.listener(|this, _: &CloseLauncher, window, _| {
                 this.close(window);
             }))
-            .on_action(cx.listener(|this, _: &SelectUp, _, cx| {
-                this.move_selection(-1, cx);
+            .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
+                this.move_selection(-1, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectDown, _, cx| {
-                this.move_selection(1, cx);
+            .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
+                this.move_selection(1, window, cx);
             }))
             .child(panel)
     }
