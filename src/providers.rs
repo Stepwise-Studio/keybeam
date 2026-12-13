@@ -282,7 +282,85 @@ fn build_icon_index() -> std::collections::HashMap<String, PathBuf> {
 /// roots per call, which is too costly per keystroke).
 pub fn folder_icon_path() -> Option<PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    FOLDER.get_or_init(|| resolve_icon("folder")).clone()
+    FOLDER
+        .get_or_init(|| {
+            // The app icon index only scans apps/ dirs under
+            // share/icons roots, but folder icons live in
+            // places/ and mimes/, and home-grown themes often
+            // sit in ~/.icons. Walk those directly (once).
+            const NAMES: [&str; 4] = ["folder", "inode-directory", "user-home", "folder-home"];
+            let home = home_dir();
+            let roots = [
+                home.join(".icons"),
+                home.join(".local/share/icons"),
+                PathBuf::from("/usr/share/icons"),
+            ];
+            let mut best: Option<(i32, PathBuf)> = None;
+            for root in &roots {
+                let Ok(themes) = std::fs::read_dir(root) else {
+                    continue;
+                };
+                for theme in themes.flatten() {
+                    let theme_path = theme.path();
+                    if !theme_path.is_dir() {
+                        continue;
+                    }
+                    for cat in ["places", "mimes", "places/scalable", "mimes/scalable"] {
+                        let cat_score = if cat.starts_with("places") { 300 } else { 200 };
+                        let cat_dir = theme_path.join(cat);
+                        let Ok(sizes) = std::fs::read_dir(&cat_dir) else {
+                            continue;
+                        };
+                        let mut dir_list: Vec<PathBuf> =
+                            sizes.flatten().map(|e| e.path()).collect();
+                        if cat.ends_with("scalable") {
+                            // Scalable categories hold files directly.
+                            dir_list.push(cat_dir.clone());
+                        }
+                        for dir in dir_list {
+                            if !dir.is_dir() {
+                                continue;
+                            }
+                            let size_name = dir
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let size_score = if size_name == "scalable" {
+                                1000
+                            } else {
+                                size_name
+                                    .split_once('x')
+                                    .and_then(|(a, _)| a.parse::<i32>().ok())
+                                    .unwrap_or(0)
+                            };
+                            let Ok(files) = std::fs::read_dir(&dir) else {
+                                continue;
+                            };
+                            for f in files.flatten() {
+                                let path = f.path();
+                                let stem = path
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                if !NAMES.contains(&stem.as_str()) {
+                                    continue;
+                                }
+                                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                                let mut score = cat_score + size_score;
+                                if ext == "svg" {
+                                    score += 10;
+                                }
+                                if best.as_ref().is_none_or(|(cur, _)| score > *cur) {
+                                    best = Some((score, path));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            best.map(|(_, p)| p)
+        })
+        .clone()
 }
 
 /// Extensions treated as previewable images in file rows.

@@ -348,7 +348,12 @@ fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().text_size(px(24.0)).child(glyph.clone()))
+                .child(
+                    div()
+                        .font_family("Noto Color Emoji")
+                        .text_size(px(24.0))
+                        .child(glyph.clone()),
+                )
                 .into_any_element();
         }
     }
