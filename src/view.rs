@@ -627,7 +627,7 @@ impl LauncherView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(110))
+                .timer(Duration::from_millis(130))
                 .await;
             let _ = this.update_in(cx, |this, window, _| this.close_now(window));
         })
@@ -836,21 +836,40 @@ impl Render for LauncherView {
                 );
         }
 
-        // Open: quick fade-in on a strong ease-out. Close: shorter
-        // fade-out; `close` removes the window when it ends.
+        // Open and close mirror each other: a subtle scale with
+        // the fade. GPUI divs have no transform API (only SVG and
+        // image elements do), so the scale animates the panel's
+        // size toward its centre inside an exact-size clipping
+        // wrapper. The slight crop at the extremes coincides with
+        // near-zero opacity, so it is never visible; mid-animation
+        // the crop is a few pixels. `close` removes the window
+        // when the closing animation ends.
+        let (panel_w, panel_h2) = (WINDOW_W, panel_h);
+        let scaled = move |el: gpui_kit::Div, s: f32, opacity: f32| {
+            el.opacity(opacity)
+                .w(px(panel_w * s))
+                .h(px(panel_h2 * s))
+                .ml(px(panel_w * (1.0 - s) / 2.0))
+                .mt(px(panel_h2 * (1.0 - s) / 2.0))
+        };
         let panel = if self.closing {
             panel.with_animation(
                 "keybeam-close",
-                Animation::new(Duration::from_millis(110)).with_easing(ease_in_out),
-                |el, delta| el.opacity(1.0 - delta),
+                Animation::new(Duration::from_millis(130)).with_easing(ease_in_out),
+                move |el, delta| scaled(el, 1.0 - 0.04 * delta, 1.0 - delta),
             )
         } else {
             panel.with_animation(
                 "keybeam-open",
                 Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(delta),
+                move |el, delta| scaled(el, 0.96 + 0.04 * delta, delta),
             )
         };
+        let panel = div()
+            .w(px(panel_w))
+            .h(px(panel_h2))
+            .overflow_hidden()
+            .child(panel);
 
         div()
             .key_context("Keybeam")
