@@ -347,13 +347,13 @@ fn pill(
                 .path(icon.to_string())
                 .size(px(13.0))
                 .flex_shrink_0()
-                .text_color(muted()),
+                .text_color(if active { accent() } else { muted() }),
         )
         .child(
             div()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(muted())
+                .text_color(if active { accent() } else { muted() })
                 .child(label),
         )
         .into_any_element()
@@ -951,6 +951,9 @@ impl LauncherView {
             return;
         }
         if let Act::CopyText(text) = &act {
+            if hit.kind == "emoji" {
+                crate::providers::record_emoji_use(text);
+            }
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             self.close_now(window);
             return;

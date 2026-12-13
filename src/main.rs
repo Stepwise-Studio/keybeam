@@ -296,6 +296,14 @@ fn run_daemon(show_on_start: bool) {
         .with_assets(assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // Bundled colour emoji font: same library on every
+            // machine instead of whichever system font happens
+            // to claim each codepoint first.
+            let _ = cx.text_system().add_fonts(vec![
+                std::borrow::Cow::Borrowed(
+                    include_bytes!("../assets/fonts/NotoColorEmoji.ttf") as &[u8],
+                ),
+            ]);
             gpui_kit::component::Theme::change(
                 gpui_kit::component::ThemeMode::Dark,
                 None,

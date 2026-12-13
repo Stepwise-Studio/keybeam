@@ -902,6 +902,72 @@ fn emoji_hit(e: &EmojiEntry, ranges: Vec<(usize, usize)>) -> Hit {
     hit
 }
 
+/// Most-used emoji counts, persisted as `emoji<TAB>count` lines
+/// under the state dir. The bare collection leads with the most
+/// used emoji so the first grid row becomes personal over time.
+fn emoji_usage_path() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|b| !b.as_os_str().is_empty())
+        .or_else(|| std::env::home_dir().map(|h| h.join(".local").join("state")))
+        .unwrap_or_else(|| PathBuf::from(".local").join("state"));
+    base.join("keybeam").join("emoji-usage.tsv")
+}
+
+fn emoji_usage() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    static USAGE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    > = std::sync::OnceLock::new();
+    USAGE.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(emoji_usage_path()) {
+            for line in text.lines() {
+                if let Some((emoji, count)) = line.split_once('\t')
+                    && let Ok(n) = count.trim().parse::<u32>()
+                {
+                    map.insert(emoji.to_string(), n);
+                }
+            }
+        }
+        std::sync::Mutex::new(map)
+    })
+}
+
+/// Record one use of an emoji (copy action) and persist the
+/// counts. Best effort: a write failure changes nothing visible.
+pub fn record_emoji_use(emoji: &str) {
+    let Ok(mut g) = emoji_usage().lock() else { return };
+    *g.entry(emoji.to_string()).or_insert(0) += 1;
+    let path = emoji_usage_path();
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let mut body = String::new();
+        for (e, n) in g.iter() {
+            body.push_str(e);
+            body.push('\t');
+            body.push_str(&n.to_string());
+            body.push('\n');
+        }
+        let _ = std::fs::write(&path, body);
+    }
+}
+
+/// Bare-collection order: highest use count first; ties and
+/// unused entries keep dataset order.
+pub fn order_by_usage<'a>(
+    entries: &'a [EmojiEntry],
+    usage: &std::collections::HashMap<String, u32>,
+) -> Vec<&'a EmojiEntry> {
+    let mut indexed: Vec<(usize, &EmojiEntry)> = entries.iter().enumerate().collect();
+    indexed.sort_by(|a, b| {
+        let ca = usage.get(a.1.emoji).copied().unwrap_or(0);
+        let cb = usage.get(b.1.emoji).copied().unwrap_or(0);
+        cb.cmp(&ca).then_with(|| a.0.cmp(&b.0))
+    });
+    indexed.into_iter().map(|(_, e)| e).collect()
+}
+
 /// Emoji search: every whitespace token must substring-match the
 /// short name or a CLDR keyword. Ranked by the tiered name score,
 /// toneless forms first on ties so skin-tone variants do not
@@ -910,9 +976,17 @@ pub fn emoji_search(query: &str, limit: usize) -> Vec<Hit> {
     let entries = emoji_entries();
     let q = query.trim().to_lowercase();
     if q.is_empty() {
-        // Bare emoji mode browses the full collection in
-        // dataset order; the grid windows 48 at a time.
-        return entries.iter().map(|e| emoji_hit(e, Vec::new())).collect();
+        // Bare emoji mode browses the full collection, most
+        // used first (dataset order for the rest); the grid
+        // windows 48 at a time.
+        let usage = emoji_usage()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        return order_by_usage(entries, &usage)
+            .into_iter()
+            .map(|e| emoji_hit(e, Vec::new()))
+            .collect();
     }
     let tokens: Vec<&str> = q.split_whitespace().collect();
     let mut scored: Vec<(i32, bool, &EmojiEntry, Vec<(usize, usize)>)> = Vec::new();
@@ -1859,6 +1933,18 @@ mod tests {
         let bare = build_hits("emoji ", &Index::default());
         assert!(bare.len() > 3000, "full collection, got {}", bare.len());
         assert!(bare.iter().all(|h| h.kind == "emoji"));
+    }
+
+    #[test]
+    fn most_used_emoji_lead_the_bare_collection() {
+        let entries = emoji_entries();
+        let mut usage = std::collections::HashMap::new();
+        usage.insert(entries[40].emoji.to_string(), 3);
+        usage.insert(entries[9].emoji.to_string(), 7);
+        let ordered = order_by_usage(entries, &usage);
+        assert_eq!(ordered[0].emoji, entries[9].emoji);
+        assert_eq!(ordered[1].emoji, entries[40].emoji);
+        assert_eq!(ordered[2].emoji, entries[0].emoji, "unused keep dataset order");
     }
 
     #[test]
