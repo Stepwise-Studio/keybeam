@@ -33,14 +33,27 @@ const FOOTER_H: f32 = 34.0;
 /// window size = panel size + 2 * WINDOW_INSET in each axis.
 pub(crate) const WINDOW_INSET: f32 = 20.0;
 
-pub(crate) fn desired_height(query_empty: bool, visible_rows: usize) -> f32 {
-    let panel = if query_empty {
+/// Extra height the window starts with, below the panel.
+/// Wayland clients cannot pick their screen position, so the
+/// compositor centres the window at map time. Starting tall
+/// makes it centre the tall area, placing the panel above the
+/// middle. On the next frame the view shrinks the window back
+/// to fit the panel exactly; the compositor keeps the top-left
+/// corner during a resize, so the panel stays up and no empty
+/// area remains.
+pub(crate) const SPAWN_EXTRA_H: f32 = 220.0;
+
+pub(crate) fn panel_height(query_empty: bool, visible_rows: usize) -> f32 {
+    if query_empty {
         HEADER_H
     } else {
         let rows = visible_rows.max(1) as f32;
         HEADER_H + LIST_PAD_V + rows * ROW_H + (rows - 1.0) * ROW_GAP + FOOTER_H
-    };
-    panel + 2.0 * WINDOW_INSET
+    }
+}
+
+pub(crate) fn desired_height(query_empty: bool, visible_rows: usize) -> f32 {
+    panel_height(query_empty, visible_rows) + 2.0 * WINDOW_INSET
 }
 
 fn fg() -> Hsla {
@@ -146,6 +159,7 @@ pub struct LauncherView {
     icon_cache: HashMap<PathBuf, Option<Arc<Image>>>,
     last_height: f32,
     _poll: Option<Task<()>>,
+    spawn_shrunk: bool,
 }
 
 impl LauncherView {
@@ -185,7 +199,13 @@ impl LauncherView {
             icon_cache: HashMap::new(),
             last_height: HEADER_H + 2.0 * WINDOW_INSET,
             _poll: None,
+            spawn_shrunk: false,
         };
+        // The window opens tall (see SPAWN_EXTRA_H) so the
+        // compositor centres it higher. The poll loop below
+        // shrinks it to fit the panel on its first tick, after
+        // the compositor has placed the tall window; the
+        // top-left corner stays put during the resize.
         view.ensure_icons();
         // No resize here: the daemon opens the window at compact
         // bounds already. Height changes happen in rebuild().
@@ -196,6 +216,16 @@ impl LauncherView {
             let latest = shared.lock().map(|g| g.clone()).unwrap_or_default();
             let changed = this
                 .update_in(cx, |this, window, cx| {
+                    if !this.spawn_shrunk {
+                        this.spawn_shrunk = true;
+                        let empty = this.input.read(cx).value().trim().is_empty();
+                        if empty {
+                            window.resize(size(
+                                px(WINDOW_W + 2.0 * WINDOW_INSET),
+                                px(desired_height(true, 0)),
+                            ));
+                        }
+                    }
                     if Arc::ptr_eq(&this.index, &latest) {
                         false
                     } else {
@@ -376,18 +406,23 @@ impl Render for LauncherView {
             .h(px(HEADER_H))
             .flex_shrink_0()
             .items_center()
-            .gap(px(12.0))
+            .gap(px(6.0))
             .px(px(16.0))
             .when(!compact, |this| {
                 this.border_b_1()
                     .border_color(Hsla { a: 0.08, ..hsla(0.0, 0.0, 1.0, 1.0) })
             })
             .child(
-                svg()
-                    .path("icons/search.svg".to_string())
-                    .size(px(20.0))
+                div()
                     .flex_shrink_0()
-                    .text_color(muted()),
+                    .relative()
+                    .top(px(-2.0))
+                    .child(
+                        svg()
+                            .path("icons/search.svg".to_string())
+                            .size(px(20.0))
+                            .text_color(muted()),
+                    ),
             )
             .child(
                 div()
@@ -397,18 +432,23 @@ impl Render for LauncherView {
                     .flex()
                     .items_center()
                     .child(
+                        // The text layout's half-leading puts the
+                        // glyphs ~3px below the box centre (font
+                        // ascent metrics). Nudge the whole input up
+                        // so the glyphs and magnifier share a centre.
                         Input::new(&self.input)
                             .appearance(false)
                             .bordered(false)
-                            .py_0()
-                            .line_height(px(20.0))
-                            .h_full()
+                            .pl(px(0.0))
+                            .relative()
+                            .top(px(-3.0))
                             .text_size(px(17.0)),
                     ),
             );
 
         let mut panel = v_flex()
-            .size_full()
+            .w(px(WINDOW_W))
+            .h(px(panel_height(compact, visible)))
             .rounded_2xl()
             .border_1()
             .border_color(Hsla { a: 0.12, ..hsla(0.0, 0.0, 1.0, 1.0) })
@@ -443,7 +483,6 @@ impl Render for LauncherView {
         div()
             .key_context("Keybeam")
             .size_full()
-            .p(px(WINDOW_INSET))
             .on_action(cx.listener(|this, _: &CloseLauncher, window, _| {
                 this.close(window);
             }))
