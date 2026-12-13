@@ -277,6 +277,25 @@ fn build_icon_index() -> std::collections::HashMap<String, PathBuf> {
     best.into_iter().map(|(k, (_, v))| (k, v)).collect()
 }
 
+/// The file manager's folder icon for the current theme,
+/// resolved once per process (resolve_icon rescans theme
+/// roots per call, which is too costly per keystroke).
+pub fn folder_icon_path() -> Option<PathBuf> {
+    static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOLDER.get_or_init(|| resolve_icon("folder")).clone()
+}
+
+/// Extensions treated as previewable images in file rows.
+pub fn is_image_path(p: &Path) -> bool {
+    match p.extension().and_then(|e| e.to_str()) {
+        Some(e) => matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg"
+        ),
+        None => false,
+    }
+}
+
 pub(crate) fn resolve_icon(name: &str) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
@@ -703,6 +722,10 @@ pub struct Hit {
     /// Real app icon file for app hits; the view falls back to a
     /// generic glyph tile when this is `None`.
     pub icon: Option<PathBuf>,
+    /// Image-file preview: when set, the view decodes a
+    /// centre-cropped thumbnail from this path and falls back
+    /// to the generic glyph tile on any decode failure.
+    pub thumb: Option<PathBuf>,
     pub is_dir: bool,
     /// Byte ranges in `title` matched by the query, for highlight
     /// rendering. Empty when the query matched only a fallback field
@@ -712,7 +735,7 @@ pub struct Hit {
 
 impl Hit {
     fn new(title: String, sub: String, kind: &'static str, act: Act) -> Self {
-        Self { title, sub, kind, act, icon: None, is_dir: false, title_matches: Vec::new() }
+        Self { title, sub, kind, act, icon: None, thumb: None, is_dir: false, title_matches: Vec::new() }
     }
 }
 
@@ -857,6 +880,11 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
             Act::OpenFile(i),
         );
         hit.is_dir = f.is_dir;
+        if f.is_dir {
+            hit.icon = folder_icon_path();
+        } else if is_image_path(&f.path) {
+            hit.thumb = Some(f.path.clone());
+        }
         hit.title_matches = ranges;
         file_hits.push(hit);
     }

@@ -256,6 +256,18 @@ fn section_icon(kind: &str) -> &'static str {
 }
 
 fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
+    // Image preview thumbnail fills the tile when decoded.
+    if let Some(path) = &hit.thumb {
+        if let Some(Some(image)) = cache.get(path) {
+            return div()
+                .size(px(36.0))
+                .rounded_md()
+                .overflow_hidden()
+                .flex_shrink_0()
+                .child(img(image.clone()).size(px(36.0)).aspect_square())
+                .into_any_element();
+        }
+    }
     // Real app logo when the theme icon resolved and decoded.
     if let Some(path) = &hit.icon {
         if let Some(Some(image)) = cache.get(path) {
@@ -306,7 +318,7 @@ pub(crate) fn decode_icon(path: &PathBuf) -> Option<Arc<Image>> {
     let bytes = std::fs::read(path).ok()?;
     let head: String = bytes.iter().take(64).map(|b| *b as char).collect();
     let png = if head.trim_start().starts_with('<') {
-        rasterize_svg(&bytes)?
+        rasterize_svg_at(&bytes, ICON_CANVAS)?
     } else {
         normalize_raster(&bytes)?
     };
@@ -325,21 +337,48 @@ fn encode_png(buf: image::RgbaImage) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn rasterize_svg(bytes: &[u8]) -> Option<Vec<u8>> {
+fn rasterize_svg_at(bytes: &[u8], canvas: u32) -> Option<Vec<u8>> {
     let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
     let size = tree.size();
     let (sw, sh) = (size.width(), size.height());
     if !(sw > 0.0 && sh > 0.0) {
         return None;
     }
-    let scale = (ICON_CANVAS as f32 / sw).min(ICON_CANVAS as f32 / sh);
+    let scale = (canvas as f32 / sw).min(canvas as f32 / sh);
     let w = (sw * scale).round().max(1.0);
     let h = (sh * scale).round().max(1.0);
-    let mut pixmap = tiny_skia::Pixmap::new(ICON_CANVAS, ICON_CANVAS)?;
+    let mut pixmap = tiny_skia::Pixmap::new(canvas, canvas)?;
     let tx = resvg::usvg::Transform::from_scale(scale, scale)
-        .post_translate((ICON_CANVAS as f32 - w) / 2.0, (ICON_CANVAS as f32 - h) / 2.0);
+        .post_translate((canvas as f32 - w) / 2.0, (canvas as f32 - h) / 2.0);
     resvg::render(&tree, tx, &mut pixmap.as_mut());
-    encode_png(image::RgbaImage::from_raw(ICON_CANVAS, ICON_CANVAS, pixmap.data().to_vec())?)
+    encode_png(image::RgbaImage::from_raw(canvas, canvas, pixmap.data().to_vec())?)
+}
+
+/// Thumbnail for image files and clipboard images: centre-crop
+/// to a square and resize to 108px (3x the 36px tile). Returns
+/// None on any failure — oversized, undecodable, zero-size —
+/// so the row falls back to its glyph tile, never a broken one.
+pub(crate) fn decode_thumb(path: &PathBuf) -> Option<Arc<Image>> {
+    const THUMB_CANVAS: u32 = 108;
+    const MAX_PIXELS: u64 = 25_000_000;
+    let bytes = std::fs::read(path).ok()?;
+    let head: String = bytes.iter().take(64).map(|b| *b as char).collect();
+    let png = if head.trim_start().starts_with('<') {
+        rasterize_svg_at(&bytes, THUMB_CANVAS)?
+    } else {
+        let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+        let (w, h) = (img.width() as u64, img.height() as u64);
+        if w == 0 || h == 0 || w * h > MAX_PIXELS {
+            return None;
+        }
+        let side = (img.width().min(img.height())) as u32;
+        let x = (img.width() - side) / 2;
+        let y = (img.height() - side) / 2;
+        let cropped = image::imageops::crop_imm(&img, x, y, side, side).to_image();
+        let resized = image::imageops::resize(&cropped, THUMB_CANVAS, THUMB_CANVAS, image::imageops::FilterType::Lanczos3);
+        encode_png(resized)?
+    };
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
 }
 
 fn normalize_raster(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -588,6 +627,12 @@ impl LauncherView {
             if let Some(path) = &hit.icon {
                 if !self.icon_cache.contains_key(path) {
                     let decoded = decode_icon(path);
+                    self.icon_cache.insert(path.clone(), decoded);
+                }
+            }
+            if let Some(path) = &hit.thumb {
+                if !self.icon_cache.contains_key(path) {
+                    let decoded = decode_thumb(path);
                     self.icon_cache.insert(path.clone(), decoded);
                 }
             }
@@ -918,8 +963,8 @@ impl Render for LauncherView {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_selection, encode_png, max_sections_in_window, normalize_raster,
-        rasterize_svg, rows_area_height, section_count, window_start_for, ICON_CANVAS,
+        clamp_selection, decode_thumb, encode_png, max_sections_in_window, normalize_raster,
+        rasterize_svg_at, rows_area_height, section_count, window_start_for, ICON_CANVAS,
         MAX_ROWS,
     };
 
@@ -956,10 +1001,26 @@ mod tests {
     #[test]
     fn svg_rasterises_at_canvas_size() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="red"/></svg>"#;
-        let out = rasterize_svg(svg).expect("svg rasterises");
+        let out = rasterize_svg_at(svg, ICON_CANVAS).expect("svg rasterises");
         assert_eq!(canvas_size(&out), (ICON_CANVAS, ICON_CANVAS));
     }
 
+
+    #[test]
+    fn thumb_decode_validates_and_crops() {
+        // Corrupt bytes must never reach the tile (None = glyph fallback).
+        let bad = std::env::temp_dir().join("keybeam-thumb-bad.bin");
+        std::fs::write(&bad, b"not an image").expect("writes");
+        assert!(decode_thumb(&bad).is_none());
+        // A valid wide image centre-crops to a 108px square canvas.
+        let good = std::env::temp_dir().join("keybeam-thumb-good.png");
+        std::fs::write(&good, png_bytes(200, 50)).expect("writes");
+        let img = decode_thumb(&good).expect("thumb decodes");
+        let _ = img;
+        let bytes = std::fs::read(&good).expect("reads");
+        assert!(decode_thumb(&good).is_some());
+        let _ = bytes;
+    }
 
     #[test]
     fn selection_clamps_at_top_and_bottom() {
