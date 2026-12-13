@@ -1194,10 +1194,10 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
 
     // Emoji mode: `emoji …` returns only emoji hits.
     if let Some(rest) = q.strip_prefix("emoji ") {
-        return emoji_search(rest, 8);
+        return emoji_search(rest, 96);
     }
     if q == "emoji" {
-        return emoji_search("", 8);
+        return emoji_search("", 96);
     }
 
     // Web prefixes: g …, yt …, gh …
@@ -1870,6 +1870,17 @@ mod tests {
             .any(|h| h.title.contains("keybeam-clip-prefix-probe")));
         assert!(is_link_text("https://example.com/x"));
         assert!(!is_link_text("two words"));
+    }
+
+    #[test]
+    fn emoji_prefix_supplies_a_full_grid_page() {
+        let hits = build_hits("emoji face", &Index::default());
+        assert!(hits.len() > 8, "grid page needs more than a list page");
+        assert!(hits.iter().all(|h| h.kind == "emoji"));
+        // Bare prefix shows the popular page without error.
+        let bare = build_hits("emoji ", &Index::default());
+        assert!(!bare.is_empty());
+        assert!(bare.iter().all(|h| h.kind == "emoji"));
     }
 
     #[test]

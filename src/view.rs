@@ -16,6 +16,10 @@ use std::time::Duration;
 gpui_kit::actions!(keybeam, [CloseLauncher, SelectUp, SelectDown]);
 
 pub(crate) const MAX_ROWS: usize = 8;
+/// Pure-emoji mode renders a glyph grid instead of list rows.
+pub(crate) const EMOJI_COLS: usize = 12;
+pub(crate) const EMOJI_VISIBLE: usize = 48;
+pub(crate) const EMOJI_CELL: f32 = 52.0;
 
 /// Window width in px (logical). Height adapts to content:
 /// the search row alone when the query is empty, then one row
@@ -343,6 +347,49 @@ fn pill(
                 .child(label),
         )
         .into_any_element()
+}
+
+/// Floating preview pill rendered while dragging a file row
+/// out of the panel (the platform drag itself carries the
+/// real paths; this is only the in-window visual).
+struct DragPreview {
+    name: String,
+    is_dir: bool,
+}
+
+impl Render for DragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded_full()
+            .border_1()
+            .border_color(Hsla { a: 0.14, ..hsla(0.0, 0.0, 1.0, 1.0) })
+            .bg(Hsla { a: 0.92, ..hsla(0.0, 0.0, 0.07, 1.0) })
+            .child(
+                svg()
+                    .path(
+                        (if self.is_dir {
+                            "icons/huge/folder-01.svg"
+                        } else {
+                            "icons/huge/file-01.svg"
+                        })
+                        .to_string(),
+                    )
+                    .size(px(16.0))
+                    .flex_shrink_0()
+                    .text_color(kind_tint("file")),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg())
+                    .child(self.name.clone()),
+            )
+    }
 }
 
 fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
@@ -691,9 +738,20 @@ impl LauncherView {
         self.apply_height(window, cx);
     }
 
+    /// Pure emoji mode (the `emoji …` prefix): every hit is an
+    /// emoji, so the panel renders a glyph grid, no titles.
+    fn emoji_grid_mode(&self) -> bool {
+        !self.hits.is_empty() && self.hits.iter().all(|h| h.kind == "emoji")
+    }
+
     /// First rendered hit index for the current selection.
     fn window_start(&self) -> usize {
-        window_start_for(self.selected, self.hits.len(), MAX_ROWS)
+        let max = if self.emoji_grid_mode() {
+            EMOJI_VISIBLE
+        } else {
+            MAX_ROWS
+        };
+        window_start_for(self.selected, self.hits.len(), max)
     }
 
     /// (panel height, results-area height) for the current
@@ -706,6 +764,17 @@ impl LauncherView {
         let q = self.input.read(cx).value().to_string();
         if q.trim().is_empty() {
             return (HEADER_H, 0.0);
+        }
+        if self.emoji_grid_mode() {
+            // Grid: full pages of EMOJI_VISIBLE cells (or all
+            // hits when fewer), so height is stable while
+            // navigating inside the mode.
+            let cells = self.hits.len().min(EMOJI_VISIBLE).max(1);
+            let grid_rows = cells.div_ceil(EMOJI_COLS);
+            let rows_h = 8.0
+                + grid_rows as f32 * EMOJI_CELL
+                + (grid_rows - 1) as f32 * ROW_GAP;
+            return (HEADER_H + rows_h + PILL_ROW_H, rows_h);
         }
         let rows = self.visible();
         (
@@ -761,6 +830,11 @@ impl LauncherView {
         // so arrow-key navigation cannot resize the Wayland
         // window mid-interaction.
         self.hovered = None;
+        let delta = if self.emoji_grid_mode() {
+            delta * EMOJI_COLS as i32
+        } else {
+            delta
+        };
         let next = clamp_selection(self.selected, delta, self.hits.len());
         if next != self.selected {
             self.selected = next;
@@ -882,7 +956,64 @@ impl Render for LauncherView {
         };
 
         let mut rows = v_flex().gap(px(ROW_GAP)).px(px(8.0)).pt(px(6.0));
-        if self.hits.is_empty() {
+        if self.emoji_grid_mode() {
+            // Pure emoji mode: a glyph-only grid, no titles or
+            // sections. Arrow keys jump by a grid row (see
+            // move_selection); click or Enter copies.
+            let mut grid = v_flex().gap(px(ROW_GAP)).px(px(16.0)).pt(px(8.0));
+            let end = (start + EMOJI_VISIBLE).min(self.hits.len());
+            for (row_idx, chunk) in
+                self.hits[start..end].chunks(EMOJI_COLS).enumerate()
+            {
+                let mut cells = h_flex().justify_center().gap(px(ROW_GAP));
+                for (ci, hit) in chunk.iter().enumerate() {
+                    let i = start + row_idx * EMOJI_COLS + ci;
+                    let glyph = match &hit.act {
+                        Act::CopyText(g) => g.clone(),
+                        _ => String::new(),
+                    };
+                    let hit_click = hit.clone();
+                    cells = cells.child(
+                        div()
+                            .id(SharedString::from(format!("emoji:{i}")))
+                            .size(px(EMOJI_CELL))
+                            .rounded(px(12.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(i == selected, |c| {
+                                c.bg(Hsla { a: 0.13, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                            })
+                            .when(i != selected && self.hovered == Some(i), |c| {
+                                c.bg(Hsla { a: 0.28, ..hsla(0.0, 0.0, 0.0, 1.0) })
+                            })
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.selected = i;
+                                    this.activate(hit_click.clone(), window, cx);
+                                }),
+                            )
+                            .on_hover(cx.listener(move |this, _, _, cx| {
+                                if this.hovered != Some(i) {
+                                    this.hovered = Some(i);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .font_family("Noto Color Emoji")
+                                    .text_size(px(30.0))
+                                    .child(glyph),
+                            ),
+                    );
+                }
+                grid = grid.child(cells);
+            }
+            rows = grid;
+        } else if self.hits.is_empty() {
             rows = rows.child(
                 div()
                     .h(px(ROW_H))
@@ -895,11 +1026,16 @@ impl Render for LauncherView {
             );
         }
         let mut prev_label: Option<&'static str> = None;
-        for (vi, hit) in self.hits.iter().skip(start).take(MAX_ROWS).enumerate() {
+        let visible_hits: Vec<&Hit> = if self.emoji_grid_mode() {
+            Vec::new()
+        } else {
+            self.hits.iter().skip(start).take(MAX_ROWS).collect()
+        };
+        for (vi, hit) in visible_hits.iter().enumerate() {
             let i = start + vi;
             let is_sel = i == selected;
             let is_hover = self.hovered == Some(i);
-            let hit = hit.clone();
+            let hit = (*hit).clone();
             let label = section_label(&hit.kind);
             if prev_label != Some(label) {
                 prev_label = Some(label);
@@ -943,10 +1079,6 @@ impl Render for LauncherView {
                 .when(!is_sel && is_hover, |r| {
                     r.bg(Hsla { a: 0.28, ..hsla(0.0, 0.0, 0.0, 1.0) })
                 })
-                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                    this.selected = i;
-                    this.activate(hit_click.clone(), window, cx);
-                }))
                 .on_hover(cx.listener(move |this, _, _, cx| {
                     // Hover is its own borderless state; it must
                     // not move the keyboard selection.
@@ -970,6 +1102,53 @@ impl Render for LauncherView {
                                 .child(hit.sub.clone()),
                         ),
                 );
+            let mut row = row;
+            if hit.kind == "file" {
+                // Drag out to any app (browser upload fields,
+                // file managers): activation waits for mouse-up
+                // so press-and-drag starts the native file drag
+                // instead of opening the file.
+                row = row.on_mouse_up(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.selected = i;
+                        this.activate(hit_click.clone(), window, cx);
+                    }),
+                );
+                if let Act::OpenFile(fi) = hit.act {
+                    if let Some(f) = self.index.files.get(fi) {
+                        let path = f.path.clone();
+                        let is_dir = f.is_dir;
+                        row = row.on_drag(
+                            path,
+                            move |p: &PathBuf, _offset, _window, cx| {
+                                cx.new(|_| DragPreview {
+                                    name: p
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| p.to_string_lossy().to_string()),
+                                    is_dir,
+                                })
+                            },
+                        );
+                        row = row.external_drag_payload(
+                            move |p: &PathBuf, _window, _cx| {
+                                Some(ExternalDragPayload::Files(FileDragPaths::new(
+                                    [(p.clone(), is_dir)],
+                                )))
+                            },
+                        );
+                    }
+                }
+            } else {
+                row = row.on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.selected = i;
+                        this.activate(hit_click.clone(), window, cx);
+                    }),
+                );
+            }
             rows = rows.child(row);
         }
 
