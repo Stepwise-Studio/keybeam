@@ -230,7 +230,7 @@ pub(crate) fn resolve_icon(name: &str) -> Option<PathBuf> {
             }
         }
     }
-    for size in ["512", "256", "192", "128", "96", "64", "48", "32"] {
+    for size in ["512", "256", "192", "128", "96", "64", "48", "32", "24", "22", "16"] {
         for suffix in ["", "@2x"] {
             for root in &roots {
                 for theme in themes {
