@@ -646,16 +646,26 @@ impl LauncherView {
         window.remove_window();
     }
 
-    fn activate(&mut self, hit: Hit, window: &mut Window) {
+    fn activate(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
         let act = hit.act.clone();
+        // Copy actions must write through GPUI while this window
+        // is still focused (Wayland write needs focus + a fresh
+        // input serial) and before it is removed. The external
+        // wl-copy/xclip path in execute() silently no-ops on
+        // machines without those tools, so it is not used here.
+        if let Act::CopyText(text) = &act {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            self.close_now(window);
+            return;
+        }
         let index = self.index.clone();
         self.close_now(window);
         std::thread::spawn(move || execute(&act, &index));
     }
 
-    fn activate_selected(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn activate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hit) = self.hits.get(self.selected).cloned() else { return };
-        self.activate(hit, window);
+        self.activate(hit, window, cx);
     }
 }
 
@@ -726,9 +736,9 @@ impl Render for LauncherView {
                         .border_1()
                         .border_color(Hsla { a: 0.12, ..hsla(0.0, 0.0, 1.0, 1.0) })
                 })
-                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, window, _| {
+                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     this.selected = i;
-                    this.activate(hit_click.clone(), window);
+                    this.activate(hit_click.clone(), window, cx);
                 }))
                 .on_hover(cx.listener(move |this, _, _, cx| {
                     // Selection only: resizing on hover feeds back
