@@ -27,7 +27,6 @@ pub(crate) const ROW_H: f32 = 52.0;
 pub(crate) const SECTION_H: f32 = 30.0;
 const ROW_GAP: f32 = 2.0;
 const LIST_PAD_V: f32 = 12.0;
-const FOOTER_H: f32 = 34.0;
 
 /// GPUI on Wayland reserves this margin on every side for the
 /// window shadow; content inside it is clipped by the compositor
@@ -60,7 +59,7 @@ pub(crate) fn panel_height(query_empty: bool, visible_rows: usize, sections: usi
     if query_empty {
         HEADER_H
     } else {
-        HEADER_H + rows_area_height(visible_rows, sections) + FOOTER_H
+        HEADER_H + rows_area_height(visible_rows, sections)
     }
 }
 
@@ -130,9 +129,6 @@ fn fg() -> Hsla {
 }
 fn muted() -> Hsla {
     hsla(0.0, 0.0, 1.0, 0.55)
-}
-fn faint() -> Hsla {
-    hsla(0.0, 0.0, 1.0, 0.38)
 }
 /// Accent colour for matched title runs (lit blue, readable on the
 /// dark translucent panel).
@@ -240,7 +236,22 @@ fn section_label(kind: &str) -> &'static str {
         "file" => "Files & Folders",
         "calc" => "Calculator",
         "sys" => "Actions",
+        "emoji" => "Emoji",
+        "clip" => "Clipboard",
         _ => "Web Search",
+    }
+}
+
+/// Header glyph per section kind (HugeIcons, vendored).
+fn section_icon(kind: &str) -> &'static str {
+    match kind {
+        "app" => "icons/huge/layout-grid.svg",
+        "file" => "icons/huge/folder-01.svg",
+        "calc" => "icons/huge/calculator-01.svg",
+        "sys" => "icons/huge/zap.svg",
+        "emoji" => "icons/huge/smile.svg",
+        "clip" => "icons/huge/clipboard.svg",
+        _ => "icons/huge/globe.svg",
     }
 }
 
@@ -377,6 +388,7 @@ pub struct LauncherView {
     /// pointer or the arrow keys.
     max_sections: usize,
     selected: usize,
+    hovered: Option<usize>,
     /// True once the compositor has activated this window at
     /// least once; guards against closing on a transient
     /// inactive report during spawn.
@@ -448,6 +460,7 @@ impl LauncherView {
             closed: false,
             closing: false,
             selected: 0,
+            hovered: None,
             index,
             shared_index,
             slot,
@@ -525,6 +538,7 @@ impl LauncherView {
         self.hits = build_hits(&q, &self.index);
         self.max_sections = Self::stable_max_sections(&self.hits);
         self.selected = 0;
+        self.hovered = None;
         self.ensure_icons();
         self.apply_height(window, cx);
     }
@@ -592,6 +606,7 @@ impl LauncherView {
         // height is a per-query constant (see layout_metrics),
         // so arrow-key navigation cannot resize the Wayland
         // window mid-interaction.
+        self.hovered = None;
         let next = clamp_selection(self.selected, delta, self.hits.len());
         if next != self.selected {
             self.selected = next;
@@ -705,6 +720,7 @@ impl Render for LauncherView {
         for (vi, hit) in self.hits.iter().skip(start).take(MAX_ROWS).enumerate() {
             let i = start + vi;
             let is_sel = i == selected;
+            let is_hover = self.hovered == Some(i);
             let hit = hit.clone();
             let label = section_label(&hit.kind);
             if prev_label != Some(label) {
@@ -716,10 +732,23 @@ impl Render for LauncherView {
                         .items_center()
                         .px(px(12.0))
                         .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(faint())
-                                .child(label.to_string()),
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    svg()
+                                        .path(section_icon(&hit.kind).to_string())
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(Hsla { a: 0.45, ..hsla(0.0, 0.0, 1.0, 1.0) }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted())
+                                        .child(label.to_string()),
+                                ),
                         ),
                 );
             }
@@ -730,22 +759,21 @@ impl Render for LauncherView {
                 .items_center()
                 .gap(px(12.0))
                 .px(px(10.0))
-                .rounded_lg()
+                .rounded(px(16.0))
                 .cursor_pointer()
-                .when(is_sel, |r| {
-                    r.bg(Hsla { a: 0.10, ..hsla(0.0, 0.0, 1.0, 1.0) })
-                        .border_1()
-                        .border_color(Hsla { a: 0.12, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                .when(is_sel, |r| r.bg(Hsla { a: 0.13, ..hsla(0.0, 0.0, 1.0, 1.0) }))
+                .when(!is_sel && is_hover, |r| {
+                    r.bg(Hsla { a: 0.06, ..hsla(0.0, 0.0, 1.0, 1.0) })
                 })
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     this.selected = i;
                     this.activate(hit_click.clone(), window, cx);
                 }))
                 .on_hover(cx.listener(move |this, _, _, cx| {
-                    // Selection only: resizing on hover feeds back
-                    // through the pointer position under the row.
-                    if this.selected != i {
-                        this.selected = i;
+                    // Hover is its own borderless state; it must
+                    // not move the keyboard selection.
+                    if this.hovered != Some(i) {
+                        this.hovered = Some(i);
                         cx.notify();
                     }
                 }))
@@ -757,7 +785,7 @@ impl Render for LauncherView {
                         .child(title_element(&hit))
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(13.0))
                                 .text_color(muted())
                                 .whitespace_nowrap()
                                 .overflow_hidden()
@@ -809,7 +837,7 @@ impl Render for LauncherView {
                             .pl(px(0.0))
                             .relative()
                             .top(px(-3.0))
-                            .text_size(px(17.0)),
+                            .text_size(px(20.0)),
                     ),
             );
 
@@ -817,34 +845,20 @@ impl Render for LauncherView {
         let mut panel = v_flex()
             .w(px(WINDOW_W))
             .h(px(panel_h))
-            .rounded_2xl()
+            .rounded(px(22.0))
             .border_1()
-            .border_color(Hsla { a: 0.12, ..hsla(0.0, 0.0, 1.0, 1.0) })
-            .bg(Hsla { a: 0.82, ..hsla(0.0, 0.0, 0.10, 1.0) })
+            .border_color(Hsla { a: 0.07, ..hsla(0.0, 0.0, 1.0, 1.0) })
+            .bg(Hsla { a: 0.85, ..hsla(0.0, 0.0, 0.05, 1.0) })
             .child(header);
 
         if !compact {
             // Exact-height rows area (no flex spacer): the panel
             // height formula and the rendered content then agree
-            // exactly, so the footer can never be pushed out.
+            // exactly.
             let rows_h = rows_h;
             panel = panel
                 .child(div().h(px(rows_h)).flex_shrink_0().overflow_hidden().child(rows))
-                .child(
-                    h_flex()
-                        .h(px(FOOTER_H))
-                        .flex_shrink_0()
-                        .items_center()
-                        .px(px(16.0))
-                        .border_t_1()
-                        .border_color(Hsla { a: 0.08, ..hsla(0.0, 0.0, 1.0, 1.0) })
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(faint())
-                                .child("↑↓ navigate   ↵ open   esc close"),
-                        ),
-                );
+                ;
         }
 
         // Open and close mirror each other: a subtle scale with
