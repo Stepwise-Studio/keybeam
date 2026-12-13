@@ -3,7 +3,7 @@
 //! `render()` reads only in-memory state; matching happens in event
 //! handlers over the pre-scanned index.
 
-use crate::providers::{build_hits, execute, Act, Hit, Index};
+use crate::providers::{build_hits, execute, Act, ClipEntry, Hit, Index};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,6 +25,8 @@ pub(crate) const HEADER_H: f32 = 56.0;
 pub(crate) const ROW_H: f32 = 52.0;
 /// Height of a section header row (Applications, Files, …).
 pub(crate) const SECTION_H: f32 = 30.0;
+/// Height of the Clipboard/Emoji pill row in results state.
+pub(crate) const PILL_ROW_H: f32 = 36.0;
 const ROW_GAP: f32 = 2.0;
 const LIST_PAD_V: f32 = 12.0;
 
@@ -59,7 +61,7 @@ pub(crate) fn panel_height(query_empty: bool, visible_rows: usize, sections: usi
     if query_empty {
         HEADER_H
     } else {
-        HEADER_H + rows_area_height(visible_rows, sections)
+        HEADER_H + rows_area_height(visible_rows, sections) + PILL_ROW_H
     }
 }
 
@@ -215,6 +217,7 @@ fn kind_icon(hit: &Hit) -> &'static str {
         }
         Act::CopyText(_) => "icons/huge/calculator-01.svg",
         Act::OpenUrl(_) => "icons/huge/globe.svg",
+        Act::CopyClip(_) => "icons/huge/clipboard.svg",
     }
 }
 
@@ -255,6 +258,84 @@ fn section_icon(kind: &str) -> &'static str {
         "clip" => "icons/huge/clipboard.svg",
         _ => "icons/huge/globe.svg",
     }
+}
+
+/// Store a clipboard item into the daemon-lived history.
+/// Images are decode-validated in providers before storing,
+/// so anything captured here can always be displayed.
+fn capture_clipboard_item(item: &ClipboardItem) {
+    let Ok(mut guard) = crate::providers::clip_history().lock() else {
+        return;
+    };
+    for e in &item.entries {
+        match e {
+            ClipboardEntry::Image(img) => {
+                guard.push_image(&img.bytes);
+            }
+            ClipboardEntry::String(s) => {
+                guard.push_text(s.text());
+            }
+            ClipboardEntry::ExternalPaths(_) => {}
+        }
+    }
+}
+
+/// Capture whatever is on the clipboard right now. Called
+/// when the panel opens or regains focus (the window must be
+/// focused for Wayland to hand us the current selection) and
+/// from the input's paste handler while the panel is open.
+fn capture_clipboard_now(cx: &mut Context<LauncherView>) {
+    if let Some(item) = cx.read_from_clipboard() {
+        capture_clipboard_item(&item);
+    }
+}
+
+/// One footer pill (Clipboard / Emoji). Clicking inserts its
+/// search prefix into the input and rebuilds results.
+fn pill(
+    cx: &mut Context<LauncherView>,
+    label: &'static str,
+    icon: &'static str,
+    prefix: &'static str,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(prefix))
+        .h(px(22.0))
+        .px(px(10.0))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .cursor_pointer()
+        .bg(Hsla { a: 0.06, ..hsla(0.0, 0.0, 1.0, 1.0) })
+        .border_1()
+        .border_color(Hsla { a: 0.08, ..hsla(0.0, 0.0, 1.0, 1.0) })
+        .on_mouse_down(
+            gpui_kit::MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                this.input
+                    .update(cx, |state, cx| state.set_value(prefix, window, cx));
+                this.rebuild(window, cx);
+                let focus = this.input.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+                cx.notify();
+            }),
+        )
+        .child(
+            svg()
+                .path(icon.to_string())
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(muted()),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(muted())
+                .child(label),
+        )
+        .into_any_element()
 }
 
 fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
@@ -487,6 +568,7 @@ impl LauncherView {
         });
         let focus = input.read(cx).focus_handle(cx);
         focus.focus(window, cx);
+        capture_clipboard_now(cx);
 
         // Close when the window loses OS focus (clicking another
         // window or the desktop), like every other launcher.
@@ -690,6 +772,7 @@ impl LauncherView {
         self.rebuild(window, cx);
         let focus = self.input.read(cx).focus_handle(cx);
         focus.focus(window, cx);
+        capture_clipboard_now(cx);
         cx.notify();
     }
 
@@ -729,6 +812,29 @@ impl LauncherView {
         // input serial) and before it is removed. The external
         // wl-copy/xclip path in execute() silently no-ops on
         // machines without those tools, so it is not used here.
+        if let Act::CopyClip(i) = &act {
+            let snap = crate::providers::clip_history()
+                .lock()
+                .map(|g| g.snapshot())
+                .unwrap_or_default();
+            match snap.get(*i) {
+                Some(ClipEntry::Text(t)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
+                    self.close_now(window);
+                }
+                Some(ClipEntry::Image { png, .. }) => {
+                    // GPUI Wayland write is text-only; image
+                    // restore needs wl-copy. If it is unavailable
+                    // the panel stays open so the failure is
+                    // visible instead of pretending success.
+                    if crate::providers::try_wl_copy_image(png) {
+                        self.close_now(window);
+                    }
+                }
+                None => {}
+            }
+            return;
+        }
         if let Act::CopyText(text) = &act {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             self.close_now(window);
@@ -897,7 +1003,11 @@ impl Render for LauncherView {
                             .pl(px(0.0))
                             .relative()
                             .top(px(-3.0))
-                            .text_size(px(20.0)),
+                            .text_size(px(20.0))
+                            .on_paste(|item, _, _| {
+                                capture_clipboard_item(item);
+                                false
+                            }),
                     ),
             );
 
@@ -918,7 +1028,16 @@ impl Render for LauncherView {
             let rows_h = rows_h;
             panel = panel
                 .child(div().h(px(rows_h)).flex_shrink_0().overflow_hidden().child(rows))
-                ;
+                .child(
+                    h_flex()
+                        .h(px(PILL_ROW_H))
+                        .flex_shrink_0()
+                        .items_center()
+                        .px(px(16.0))
+                        .gap(px(8.0))
+                        .child(pill(cx, "Clipboard", "icons/huge/clipboard.svg", "clip "))
+                        .child(pill(cx, "Emoji", "icons/huge/smile.svg", "emoji ")),
+                );
         }
 
         // Open and close mirror each other: a subtle scale with

@@ -708,6 +708,8 @@ pub enum Act {
     LaunchApp(usize),
     OpenFile(usize),
     CopyText(String),
+    /// Paste clipboard-history entry by snapshot index.
+    CopyClip(usize),
     OpenUrl(String),
     Sys(&'static str),
 }
@@ -881,9 +883,236 @@ pub fn emoji_search(query: &str, limit: usize) -> Vec<Hit> {
         .collect()
 }
 
+/// One clipboard-history entry. Images live on disk under the
+/// cache dir; an entry is only stored after its bytes fully
+/// decode, so a stored image can never render broken.
+#[derive(Clone, Debug)]
+pub enum ClipEntry {
+    Text(String),
+    Image {
+        png: PathBuf,
+        thumb: PathBuf,
+        w: u32,
+        h: u32,
+    },
+}
+
+/// Recent clipboard items, newest first, capped at 5.
+/// Daemon-lived (process-wide static): the panel window is
+/// recreated per open, so history cannot live in the view.
+#[derive(Clone, Debug, Default)]
+pub struct ClipHistory {
+    pub entries: std::collections::VecDeque<ClipEntry>,
+}
+
+pub const CLIP_CAP: usize = 5;
+
+pub fn clip_history() -> &'static std::sync::Arc<std::sync::Mutex<ClipHistory>> {
+    static HIST: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<ClipHistory>>> =
+        std::sync::OnceLock::new();
+    HIST.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(ClipHistory::default())))
+}
+
+fn clip_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let dir = base.join("keybeam").join("clipboard");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+pub fn is_link_text(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && !t.chars().any(char::is_whitespace)
+        && (t.starts_with("http://") || t.starts_with("https://"))
+}
+
+impl ClipHistory {
+    pub fn snapshot(&self) -> Vec<ClipEntry> {
+        self.entries.iter().cloned().collect()
+    }
+
+    fn push_entry(&mut self, entry: ClipEntry) {
+        self.entries.push_front(entry);
+        while self.entries.len() > CLIP_CAP {
+            if let Some(ClipEntry::Image { png, thumb, .. }) = self.entries.pop_back() {
+                let _ = std::fs::remove_file(&png);
+                let _ = std::fs::remove_file(&thumb);
+            }
+        }
+    }
+
+    pub fn push_text(&mut self, text: &str) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        let mut text = text.to_string();
+        if text.len() > 1_000_000 {
+            text.truncate(1_000_000);
+            while !text.is_char_boundary(text.len()) {
+                text.pop();
+            }
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| matches!(e, ClipEntry::Text(t) if t == &text))
+        {
+            let e = self.entries.remove(pos).expect("position exists");
+            self.entries.push_front(e);
+            return true;
+        }
+        self.push_entry(ClipEntry::Text(text));
+        true
+    }
+
+    /// Validate-then-store an image. Returns false (and stores
+    /// nothing) for corrupt, oversized, or unwritable images.
+    pub fn push_image(&mut self, bytes: &[u8]) -> bool {
+        const MAX_BYTES: usize = 25_000_000;
+        const MAX_PIXELS: u64 = 50_000_000;
+        if bytes.is_empty() || bytes.len() > MAX_BYTES {
+            return false;
+        }
+        let img = match image::load_from_memory(bytes) {
+            Ok(i) => i,
+            Err(_) => return false,
+        };
+        let (w, h) = (img.width(), img.height());
+        if w == 0 || h == 0 || w as u64 * h as u64 > MAX_PIXELS {
+            return false;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let hash = format!("{:016x}", hasher.finish());
+        let Some(dir) = clip_dir() else { return false };
+        let png = dir.join(format!("{hash}.png"));
+        if let Some(pos) = self.entries.iter().position(|e| {
+            matches!(e, ClipEntry::Image { png: p, .. } if p == &png)
+        }) {
+            let e = self.entries.remove(pos).expect("position exists");
+            self.entries.push_front(e);
+            return true;
+        }
+        if std::fs::write(&png, bytes).is_err() {
+            return false;
+        }
+        let thumb = dir.join(format!("{hash}_thumb.png"));
+        let rgba = img.to_rgba8();
+        let side = rgba.width().min(rgba.height());
+        let x = (rgba.width() - side) / 2;
+        let y = (rgba.height() - side) / 2;
+        let cropped = image::imageops::crop_imm(&rgba, x, y, side, side).to_image();
+        let resized = image::imageops::resize(
+            &cropped,
+            112,
+            112,
+            image::imageops::FilterType::Lanczos3,
+        );
+        if image::DynamicImage::ImageRgba8(resized).save(&thumb).is_err() {
+            let _ = std::fs::remove_file(&png);
+            return false;
+        }
+        // Re-decode the written thumbnail: only displayable
+        // images ever enter the history.
+        match std::fs::read(&thumb) {
+            Ok(b) if image::load_from_memory(&b).is_ok() => {}
+            _ => {
+                let _ = std::fs::remove_file(&png);
+                let _ = std::fs::remove_file(&thumb);
+                return false;
+            }
+        }
+        self.push_entry(ClipEntry::Image { png, thumb, w, h });
+        true
+    }
+}
+
+/// Best-effort image restore via wl-copy (GPUI's Wayland
+/// clipboard write is text-only). False when unavailable.
+pub fn try_wl_copy_image(png: &Path) -> bool {
+    use std::os::unix::process::CommandExt;
+    let Ok(file) = std::fs::File::open(png) else {
+        return false;
+    };
+    Command::new("wl-copy")
+        .args(["--type", "image/png"])
+        .stdin(Stdio::from(file))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .is_ok()
+}
+
+/// Clipboard-mode hits for the `clip …` / `clipboard …` prefix.
+/// Empty rest shows every entry (max 5, newest first).
+pub fn clip_search(rest: &str) -> Vec<Hit> {
+    let snap = clip_history()
+        .lock()
+        .map(|g| g.snapshot())
+        .unwrap_or_default();
+    let rest_lc = rest.trim().to_lowercase();
+    let mut out = Vec::new();
+    for (i, entry) in snap.iter().enumerate() {
+        match entry {
+            ClipEntry::Text(t) => {
+                if !rest_lc.is_empty() && !t.to_lowercase().contains(&rest_lc) {
+                    continue;
+                }
+                let preview: String = t.lines().next().unwrap_or("").chars().take(120).collect();
+                let mut hit = Hit::new(
+                    preview.clone(),
+                    if is_link_text(t) {
+                        "Link — Enter copies".into()
+                    } else {
+                        "Copied text — Enter copies".into()
+                    },
+                    "clip",
+                    Act::CopyClip(i),
+                );
+                if !rest_lc.is_empty() {
+                    if let Some((_, ranges)) = match_score(rest.trim(), &preview) {
+                        hit.title_matches = ranges;
+                    }
+                }
+                out.push(hit);
+            }
+            ClipEntry::Image { thumb, w, h, .. } => {
+                if !rest_lc.is_empty() && rest_lc != "image" {
+                    continue;
+                }
+                let mut hit = Hit::new(
+                    format!("Image {w}×{h}"),
+                    "Enter copies the image".into(),
+                    "clip",
+                    Act::CopyClip(i),
+                );
+                hit.thumb = Some(thumb.clone());
+                out.push(hit);
+            }
+        }
+    }
+    out
+}
+
 pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
     let q = query.trim();
     let mut hits: Vec<Hit> = Vec::new();
+
+    // Clipboard mode: `clip …` / `clipboard …` lists recent copies.
+    if let Some(rest) = q.strip_prefix("clipboard ") {
+        return clip_search(rest);
+    }
+    if let Some(rest) = q.strip_prefix("clip ") {
+        return clip_search(rest);
+    }
+    if q == "clip" || q == "clipboard" {
+        return clip_search("");
+    }
 
     // Emoji mode: `emoji …` returns only emoji hits.
     if let Some(rest) = q.strip_prefix("emoji ") {
@@ -1119,6 +1348,47 @@ pub fn execute(act: &Act, index: &Index) {
         Act::OpenFile(i) => {
             if let Some(f) = index.files.get(*i) {
                 spawn_detached("xdg-open", &[&f.path.to_string_lossy()]);
+            }
+        }
+        Act::CopyClip(i) => {
+            let snap = clip_history()
+                .lock()
+                .map(|g| g.snapshot())
+                .unwrap_or_default();
+            match snap.get(*i) {
+                Some(ClipEntry::Text(t)) => {
+                    let text = t.clone();
+                    std::thread::spawn(move || {
+                        use std::os::unix::process::CommandExt;
+                        for prog in ["wl-copy", "xclip"] {
+                            let args: &[&str] = if prog == "wl-copy" {
+                                &[]
+                            } else {
+                                &["-selection", "clipboard"]
+                            };
+                            if let Ok(mut child) = Command::new(prog)
+                                .args(args)
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .process_group(0)
+                                .spawn()
+                            {
+                                if let Some(mut stdin) = child.stdin.take() {
+                                    let _ = stdin.write_all(text.as_bytes());
+                                }
+                                return;
+                            }
+                        }
+                    });
+                }
+                Some(ClipEntry::Image { png, .. }) => {
+                    let png = png.clone();
+                    std::thread::spawn(move || {
+                        try_wl_copy_image(&png);
+                    });
+                }
+                None => {}
             }
         }
         Act::CopyText(text) => {
@@ -1477,6 +1747,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clip_history_dedupes_caps_and_validates() {
+        let mut h = ClipHistory::default();
+        assert!(h.push_text("keybeam-clip-alpha"));
+        assert!(h.push_text("second item"));
+        // Duplicate moves to front, no growth.
+        assert!(h.push_text("keybeam-clip-alpha"));
+        assert_eq!(h.entries.len(), 2);
+        assert!(matches!(&h.entries[0], ClipEntry::Text(t) if t == "keybeam-clip-alpha"));
+        // Cap at 5.
+        for i in 0..6 {
+            assert!(h.push_text(&format!("filler {i}")));
+        }
+        assert_eq!(h.entries.len(), CLIP_CAP);
+        // Corrupt image bytes are rejected, never stored.
+        assert!(!h.push_image(b"definitely not an image"));
+        assert!(h.entries.iter().all(|e| matches!(e, ClipEntry::Text(_))));
+        // Empty/whitespace text is skipped.
+        assert!(!h.push_text("   "));
+        // A valid PNG stores with dimensions.
+        let img = image::RgbaImage::from_pixel(8, 4, image::Rgba([10, 20, 30, 255]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("png encodes");
+        assert!(h.push_image(&buf));
+        assert!(matches!(&h.entries[0], ClipEntry::Image { w: 8, h: 4, .. }));
+    }
+
+    #[test]
+    fn clip_prefix_lists_history() {
+        clip_history().lock().unwrap().push_text("keybeam-clip-prefix-probe");
+        let hits = build_hits("clip ", &Index::default());
+        assert!(hits.iter().all(|h| h.kind == "clip"));
+        assert!(hits
+            .iter()
+            .any(|h| h.title.contains("keybeam-clip-prefix-probe")));
+        let filtered = build_hits("clip prefix-probe", &Index::default());
+        assert!(filtered
+            .iter()
+            .any(|h| h.title.contains("keybeam-clip-prefix-probe")));
+        assert!(is_link_text("https://example.com/x"));
+        assert!(!is_link_text("two words"));
     }
 
     #[test]
