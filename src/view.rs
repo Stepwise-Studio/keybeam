@@ -549,10 +549,24 @@ impl Render for DragPreview {
 }
 
 fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
-    // Calculator rows are bare "= answer" text: an empty spacer
-    // keeps the text column aligned with icon rows.
+    // Calculator rows: "=" itself is the tile graphic,
+    // centred in the tile slot so a clear gap separates the
+    // sign from the answer in the text column.
     if hit.kind == "calc" {
-        return div().size(px(36.0)).flex_shrink_0().into_any_element();
+        return div()
+            .size(px(36.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_size(px(22.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(fg())
+                    .child("="),
+            )
+            .into_any_element();
     }
     // Folder picker rows render a checkbox: filled with a
     // check when the folder is in the search selection.
