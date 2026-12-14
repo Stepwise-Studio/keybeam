@@ -395,6 +395,7 @@ fn paste_attempts(text: &str) -> Vec<(String, Vec<String>)> {
 fn try_direct_paste(text: String) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
+        let mut pasted = false;
         for (prog, args) in paste_attempts(&text) {
             let ok = std::process::Command::new(&prog)
                 .args(&args)
@@ -405,10 +406,39 @@ fn try_direct_paste(text: String) {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if ok {
+                pasted = true;
                 break;
             }
         }
+        if !pasted {
+            notify_copied_once();
+        }
     });
+}
+
+/// Stock GNOME/Wayland exposes no virtual keyboard, so on most
+/// machines the copy above is as far as Enter can go: the text
+/// is on the clipboard and the previous window has focus again,
+/// but nothing types it. Say so once per daemon run (via
+/// notify-send) instead of failing silently, so the fallback
+/// reads as intended behaviour rather than a broken paste.
+fn notify_copied_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if SHOWN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::process::Command::new("notify-send")
+        .args([
+            "-a",
+            "Keybeam",
+            "Copied to clipboard",
+            "Press Ctrl+V to paste it into the previous window",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 /// Capture whatever is on the clipboard right now. Called
