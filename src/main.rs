@@ -238,17 +238,21 @@ async fn toggle_window(
         options.focus = true;
         options.show = true;
         options.app_id = Some("keybeam".into());
-        // Open at the panel's true maximum height. The
-        // compositor centres the initial window, so the panel
-        // top after the first-tick shrink is the centred tall
-        // window's top: known, and high enough that even the
-        // tallest result set (8 rows, 6 sections) cannot reach
-        // the bottom edge. Resizing during window construction
-        // fights the first Wayland configure, so the maximum
-        // size goes in the initial bounds and the poll loop
-        // shrinks to compact on its first tick.
+        // Open at the spawn height that centres the panel top
+        // at 30% of the display height. Requested origins are
+        // ignored on Wayland, so the top is derived from the
+        // centred spawn height (see panel_cap_px): the height
+        // cap still guarantees the tallest result set cannot
+        // reach the bottom edge. Resizing during window
+        // construction fights the first Wayland configure, so
+        // the spawn size goes in the initial bounds and the
+        // poll loop resizes to compact on its first tick.
         let win_w = view::WINDOW_W + 2.0 * view::WINDOW_INSET;
-        let tall_h = view::max_window_height();
+        let disp_h = cx
+            .primary_display()
+            .map(|d| d.bounds().size.height / gpui_kit::px(1.0))
+            .unwrap_or(1080.0);
+        let tall_h = view::spawn_window_height(disp_h);
         let anchored = Bounds::centered(None, size(px(win_w), px(tall_h)), cx);
         let bounds = Bounds {
             origin: anchored.origin,

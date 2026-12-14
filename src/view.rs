@@ -49,6 +49,36 @@ pub(crate) fn max_window_height() -> f32 {
     panel_height(false, MAX_ROWS, 6) + 2.0 * WINDOW_INSET
 }
 
+/// Fixed panel height shared by the Emoji and Clipboard pill
+/// modes (full grid page): header + grid rows + pill row.
+pub(crate) fn fixed_mode_panel_height() -> f32 {
+    let grid_rows = EMOJI_VISIBLE.div_ceil(EMOJI_COLS);
+    let rows_h = 8.0
+        + grid_rows as f32 * EMOJI_CELL
+        + (grid_rows - 1) as f32 * ROW_GAP;
+    HEADER_H + rows_h + PILL_ROW_H
+}
+
+/// Panel top edge target: 30% down the display, but never so
+/// low that the fixed pill-mode pages would cross the 24px
+/// bottom margin the height cap keeps.
+pub(crate) fn spawn_top_px(disp_h: f32) -> f32 {
+    let latest = disp_h - 24.0 - fixed_mode_panel_height();
+    (disp_h * 0.30).min(latest).max(WINDOW_INSET)
+}
+
+/// Spawn window height whose compositor-centred top edge
+/// lands the panel at `spawn_top_px`: centre slack above the
+/// window equals `top - WINDOW_INSET` on each side. Clamped
+/// to the true maximum on tall displays and to at least the
+/// compact search-only height.
+pub(crate) fn spawn_window_height(disp_h: f32) -> f32 {
+    let top = spawn_top_px(disp_h);
+    let h = disp_h - 2.0 * (top - WINDOW_INSET);
+    h.min(max_window_height())
+        .max(HEADER_H + PILL_ROW_H + 2.0 * WINDOW_INSET)
+}
+
 /// Height of the scrollable results area: rows plus section
 /// headers, with one gap between every element.
 pub(crate) fn rows_area_height(visible_rows: usize, sections: usize) -> f32 {
@@ -1027,7 +1057,7 @@ impl LauncherView {
         // spawn window (see max_window_height), and requested
         // origins are not honoured on Wayland. Half the slack
         // above the spawn window is the window top edge.
-        let top = (disp_h - px(max_window_height())) * 0.5 + px(WINDOW_INSET);
+        let top = (disp_h - px(spawn_window_height(disp_h / px(1.0)))) * 0.5 + px(WINDOW_INSET);
         let cap = disp_h - px(24.0) - top;
         let floor = px(HEADER_H + PILL_ROW_H);
         if cap > floor { cap } else { floor }
@@ -1071,21 +1101,14 @@ impl LauncherView {
             // Fixed full-page height, shared with Clipboard
             // mode below: pill modes never resize between each
             // other, and filtering inside a mode stays put.
-            let cells = EMOJI_VISIBLE;
-            let grid_rows = cells.div_ceil(EMOJI_COLS);
-            let rows_h = 8.0
-                + grid_rows as f32 * EMOJI_CELL
-                + (grid_rows - 1) as f32 * ROW_GAP;
-            return (HEADER_H + rows_h + PILL_ROW_H, rows_h);
+            let panel = fixed_mode_panel_height();
+            return (panel, panel - HEADER_H - PILL_ROW_H);
         }
         if self.clip_list_mode() {
             // Same fixed height as emoji mode (full grid page);
             // entries stay top-aligned, empty space below.
-            let grid_rows = EMOJI_VISIBLE.div_ceil(EMOJI_COLS);
-            let rows_h = 8.0
-                + grid_rows as f32 * EMOJI_CELL
-                + (grid_rows - 1) as f32 * ROW_GAP;
-            return (HEADER_H + rows_h + PILL_ROW_H, rows_h);
+            let panel = fixed_mode_panel_height();
+            return (panel, panel - HEADER_H - PILL_ROW_H);
         }
         let cap_rows = self.row_capacity(window, cx);
         let start = self.window_start(cap_rows);
@@ -1829,10 +1852,25 @@ impl Render for LauncherView {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_selection, decode_thumb, encode_png, max_sections_in_window, normalize_raster,
-        rasterize_svg_at, rows_area_height, section_count, window_start_for, ICON_CANVAS,
-        MAX_ROWS,
+        clamp_selection, decode_thumb, encode_png, fixed_mode_panel_height,
+        max_sections_in_window, normalize_raster, rasterize_svg_at, rows_area_height,
+        section_count, spawn_top_px, spawn_window_height, window_start_for, ICON_CANVAS,
+        MAX_ROWS, WINDOW_INSET,
     };
+
+    #[test]
+    fn spawn_places_panel_at_thirty_percent() {
+        // 1080p: top at 30%, and the spawn height really
+        // centres to that top (the derivation panel_cap_px uses).
+        assert!((spawn_top_px(1080.0) - 324.0).abs() < 0.01);
+        let centred_top = (1080.0 - spawn_window_height(1080.0)) * 0.5 + WINDOW_INSET;
+        assert!((centred_top - 324.0).abs() < 0.01);
+        // Fixed pill-mode pages still clear the bottom margin.
+        assert!(centred_top + fixed_mode_panel_height() <= 1080.0 - 24.0);
+        // Small displays: the fixed-mode constraint wins.
+        assert!(spawn_top_px(768.0) + fixed_mode_panel_height() <= 768.0 - 24.0);
+        assert!((spawn_top_px(500.0) - (500.0 - 24.0 - fixed_mode_panel_height())).abs() < 0.01);
+    }
 
     fn png_bytes(w: u32, h: u32) -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255]));
