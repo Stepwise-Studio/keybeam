@@ -287,6 +287,7 @@ fn kind_icon(hit: &Hit) -> &'static str {
         Act::CopyText(_) => "icons/huge/calculator.svg",
         Act::OpenUrl(_) => "icons/huge/globe.svg",
         Act::CopyClip(_) => "icons/huge/clipboard.svg",
+        Act::ToggleFolder(_) => "icons/huge/folder-01.svg",
     }
 }
 
@@ -298,6 +299,7 @@ fn kind_tint(kind: &str) -> Hsla {
         "web" => hsla(0.55, 0.70, 0.70, 1.0),
         "emoji" => hsla(0.09, 0.75, 0.62, 1.0),
         "clip" => hsla(0.75, 0.35, 0.65, 1.0),
+        "folderpick" => hsla(0.11, 0.75, 0.66, 1.0),
         _ => hsla(0.0, 0.0, 0.95, 1.0),
     }
 }
@@ -312,6 +314,7 @@ fn section_label(kind: &str) -> &'static str {
         "sys" => "Actions",
         "emoji" => "Emoji",
         "clip" => "Clipboard",
+        "folderpick" => "Search folders",
         _ => "Web Search",
     }
 }
@@ -325,6 +328,7 @@ fn section_icon(kind: &str) -> &'static str {
         "sys" => "icons/huge/zap.svg",
         "emoji" => "icons/huge/smile.svg",
         "clip" => "icons/huge/clipboard.svg",
+        "folderpick" => "icons/huge/folder-01.svg",
         _ => "icons/huge/globe.svg",
     }
 }
@@ -550,6 +554,42 @@ fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
     if hit.kind == "calc" {
         return div().size(px(36.0)).flex_shrink_0().into_any_element();
     }
+    // Folder picker rows render a checkbox: filled with a
+    // check when the folder is in the search selection.
+    if hit.kind == "folderpick" {
+        let mut checkbox = div()
+            .size(px(20.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0();
+        if hit.checked {
+            checkbox = checkbox
+                .bg(hsla(0.0, 0.0, 1.0, 1.0))
+                .border_1()
+                .border_color(hsla(0.0, 0.0, 1.0, 1.0))
+                .child(
+                    svg()
+                        .path("icons/huge/check.svg".to_string())
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(hsla(0.0, 0.0, 0.22, 1.0)),
+                );
+        } else {
+            checkbox = checkbox
+                .border_1()
+                .border_color(Hsla { a: 0.28, ..hsla(0.0, 0.0, 1.0, 1.0) });
+        }
+        return div()
+            .size(px(36.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(checkbox)
+            .into_any_element();
+    }
     // Emoji hits render the glyph itself in the tile.
     if hit.kind == "emoji" {
         if let Act::CopyText(glyph) = &hit.act {
@@ -736,6 +776,7 @@ enum Mode {
     Normal,
     Emoji,
     Clipboard,
+    Folders,
 }
 
 pub struct LauncherView {
@@ -1013,6 +1054,7 @@ impl LauncherView {
             Mode::Normal => build_hits(&q, &self.index),
             Mode::Emoji => crate::providers::emoji_search(&q, 96),
             Mode::Clipboard => crate::providers::clip_search(&q),
+            Mode::Folders => crate::providers::folder_picker_hits(&q),
         };
         self.selected = 0;
         self.hovered = None;
@@ -1386,6 +1428,39 @@ impl LauncherView {
             self.close_now(window);
             return;
         }
+        // "Search folders…" opens the visual picker in place
+        // instead of closing the panel.
+        if let Act::Sys("folders") = &act {
+            self.mode = Mode::Folders;
+            self.input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.rebuild(window, cx);
+            cx.notify();
+            return;
+        }
+        // Toggle writes folders.txt immediately, then rescans
+        // the index in the background; the picker stays open
+        // and keeps the selection where it was.
+        if let Act::ToggleFolder(path) = &act {
+            crate::providers::toggle_search_folder(path);
+            let shared = self.shared_index.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            crate::providers::scan_index(tx);
+            std::thread::spawn(move || {
+                if let Ok(idx) = rx.recv() {
+                    if let Ok(mut g) = shared.lock() {
+                        *g = Arc::new(idx);
+                    }
+                }
+            });
+            let sel = self.selected;
+            self.rebuild(window, cx);
+            if !self.hits.is_empty() {
+                self.selected = sel.min(self.hits.len() - 1);
+            }
+            cx.notify();
+            return;
+        }
         let index = self.index.clone();
         self.close_now(window);
         std::thread::spawn(move || execute(&act, &index));
@@ -1414,6 +1489,10 @@ impl Render for LauncherView {
             "Indexing your apps and files…".to_string()
         } else if self.mode == Mode::Clipboard && query.trim().is_empty() {
             "Nothing copied yet — copy text or an image first".to_string()
+        } else if self.mode == Mode::Folders && query.trim().is_empty() {
+            "No folders found under your home folder".to_string()
+        } else if self.mode == Mode::Folders {
+            format!("No folders matching \u{201c}{query}\u{201d}")
         } else if query.is_empty() {
             "Type to search apps, files, actions and the web".to_string()
         } else {
