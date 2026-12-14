@@ -1256,6 +1256,12 @@ fn favicon_cached_or_fetch(domain: &str) -> Option<PathBuf> {
 
 /// Ready-made link preview for a row title, if its favicon
 /// has landed in the cache (see `favicon_cached_or_fetch`).
+/// Google's own icon for the default web-search row, fetched
+/// and cached like link favicons.
+pub fn google_favicon() -> Option<PathBuf> {
+    favicon_cached_or_fetch("www.google.com")
+}
+
 pub fn favicon_for_link(title: &str) -> Option<PathBuf> {
     if !is_link_text(title) {
         return None;
@@ -1501,13 +1507,14 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
     hits.extend(sys_hits);
     let mut web_hit = Hit::new(
         format!("Search the web for “{q}”"),
-        "Google — opens in your default browser".into(),
+        String::new(),
         "web",
         Act::OpenUrl(format!(
             "https://www.google.com/search?q={}",
             url_encode(q)
         )),
     );
+    web_hit.thumb = google_favicon();
     if let Some((_, ranges)) = match_score(q, &web_hit.title) {
         web_hit.title_matches = ranges;
     }

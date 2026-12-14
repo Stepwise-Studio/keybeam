@@ -44,6 +44,8 @@ const HUGE: &[(&str, &[u8])] = &[
     ("image-01", include_bytes!("../assets/icons/huge/image-01.svg")),
     ("text-01", include_bytes!("../assets/icons/huge/text-01.svg")),
     ("link-01", include_bytes!("../assets/icons/huge/link-01.svg")),
+    ("task-01", include_bytes!("../assets/icons/huge/task-01.svg")),
+    ("app-store", include_bytes!("../assets/icons/huge/app-store.svg")),
 ];
 
 const PREFIX: &str = "icons/huge/";

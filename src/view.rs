@@ -30,7 +30,7 @@ pub(crate) const ROW_H: f32 = 52.0;
 /// Height of a section header row (Applications, Files, …).
 pub(crate) const SECTION_H: f32 = 30.0;
 /// Height of the Clipboard/Emoji pill row in results state.
-pub(crate) const PILL_ROW_H: f32 = 46.0;
+pub(crate) const PILL_ROW_H: f32 = 50.0;
 const ROW_GAP: f32 = 2.0;
 const LIST_PAD_V: f32 = 12.0;
 
@@ -174,6 +174,7 @@ fn title_element(hit: &Hit) -> AnyElement {
             _ => merged.push((s, e)),
         }
     }
+    let has_match = !merged.is_empty();
     let mut segments: Vec<(String, bool)> = Vec::new();
     let mut cursor = 0usize;
     for (s, e) in merged {
@@ -189,13 +190,16 @@ fn title_element(hit: &Hit) -> AnyElement {
     if segments.is_empty() {
         segments.push((hit.title.clone(), false));
     }
+    // With a match present, unmatched runs drop to zinc-400 so
+    // the zinc-50 matched runs read clearly lit against them.
+    let base = if has_match { muted() } else { fg() };
     let mut row = h_flex().min_w_0().overflow_hidden().items_center();
     for (text, matched) in segments {
         let mut run = div()
             .flex_shrink_0()
             .text_size(px(15.0))
             .whitespace_nowrap()
-            .text_color(if matched { accent() } else { fg() });
+            .text_color(if matched { accent() } else { base });
         if matched {
             run = run.font_weight(FontWeight::BOLD);
         }
@@ -223,7 +227,7 @@ fn kind_icon(hit: &Hit) -> &'static str {
         Act::Sys("settings") => "icons/huge/settings-01.svg",
         Act::Sys("sleep") => "icons/huge/sleeping.svg",
         Act::Sys(_) => "icons/huge/zap.svg",
-        Act::LaunchApp(_) => "icons/huge/layout-grid.svg",
+        Act::LaunchApp(_) => "icons/huge/app-store.svg",
         Act::OpenFile(_) => {
             if hit.is_dir {
                 "icons/huge/folder-01.svg"
@@ -233,7 +237,7 @@ fn kind_icon(hit: &Hit) -> &'static str {
         }
         Act::CopyText(_) => "icons/huge/calculator-01.svg",
         Act::OpenUrl(_) => "icons/huge/globe.svg",
-        Act::CopyClip(_) => "icons/huge/clipboard.svg",
+        Act::CopyClip(_) => "icons/huge/task-01.svg",
     }
 }
 
@@ -266,12 +270,12 @@ fn section_label(kind: &str) -> &'static str {
 /// Header glyph per section kind (HugeIcons, vendored).
 fn section_icon(kind: &str) -> &'static str {
     match kind {
-        "app" => "icons/huge/layout-grid.svg",
+        "app" => "icons/huge/app-store.svg",
         "file" => "icons/huge/folder-01.svg",
         "calc" => "icons/huge/calculator-01.svg",
         "sys" => "icons/huge/zap.svg",
         "emoji" => "icons/huge/smile.svg",
-        "clip" => "icons/huge/clipboard.svg",
+        "clip" => "icons/huge/task-01.svg",
         _ => "icons/huge/globe.svg",
     }
 }
@@ -339,8 +343,8 @@ fn pill(
 ) -> AnyElement {
     div()
         .id(SharedString::from(label))
-        .h(px(22.0))
-        .px(px(10.0))
+        .h(px(26.0))
+        .px(px(13.0))
         .rounded_full()
         .flex()
         .items_center()
@@ -372,13 +376,13 @@ fn pill(
         .child(
             svg()
                 .path(icon.to_string())
-                .size(px(13.0))
+                .size(px(15.0))
                 .flex_shrink_0()
                 .text_color(if active { accent() } else { muted() }),
         )
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if active { accent() } else { muted() })
                 .child(label),
@@ -519,7 +523,7 @@ pub(crate) fn decode_icon(path: &PathBuf) -> Option<Arc<Image>> {
 
 /// Raster canvas for icons drawn at 28px in the tile: 2x
 /// supersample so the GPU only minifies 2x (it has no mipmaps).
-const ICON_CANVAS: u32 = 56;
+const ICON_CANVAS: u32 = 72;
 
 fn encode_png(buf: image::RgbaImage) -> Option<Vec<u8>> {
     let mut out = Vec::new();
@@ -623,11 +627,6 @@ pub struct LauncherView {
     _input_sub: Subscription,
     _activation_sub: Subscription,
     hits: Vec<Hit>,
-    /// Section-header count of the tallest renderable window.
-    /// Recomputed per query in `rebuild`; constant while
-    /// navigating, so the panel height never shifts under the
-    /// pointer or the arrow keys.
-    max_sections: usize,
     selected: usize,
     hovered: Option<usize>,
     mode: Mode,
@@ -702,7 +701,6 @@ impl LauncherView {
             input,
             _input_sub: input_sub,
             _activation_sub: activation_sub,
-            max_sections: Self::stable_max_sections(&hits),
             hits,
             seen_active,
             last_screenshot: None,
@@ -775,6 +773,15 @@ impl LauncherView {
                         // A link favicon may land after the
                         // first render; pick it up on the next
                         // tick instead of waiting for a retype.
+                        let web_ready = this
+                            .hits
+                            .iter()
+                            .any(|h| h.kind == "web" && h.thumb.is_none())
+                            && crate::providers::google_favicon().is_some();
+                        if web_ready {
+                            this.rebuild(window, cx);
+                            cx.notify();
+                        }
                         if this.mode == Mode::Clipboard {
                             let titles: Vec<String> = this
                                 .hits
@@ -804,14 +811,6 @@ impl LauncherView {
             }
         }));
         view
-    }
-
-    /// Tallest-window section count for a hit list; see
-    /// `max_sections_in_window`.
-    fn stable_max_sections(hits: &[Hit]) -> usize {
-        let labels: Vec<&'static str> =
-            hits.iter().map(|hit| section_label(&hit.kind)).collect();
-        max_sections_in_window(&labels, MAX_ROWS)
     }
 
     /// Re-read the clipboard and report whether history changed.
@@ -882,11 +881,6 @@ impl LauncherView {
             Mode::Emoji => crate::providers::emoji_search(&q, 96),
             Mode::Clipboard => crate::providers::clip_search(&q),
         };
-        self.max_sections = if self.clip_list_mode() {
-            0
-        } else {
-            Self::stable_max_sections(&self.hits)
-        };
         self.selected = 0;
         self.hovered = None;
         self.ensure_icons();
@@ -919,11 +913,10 @@ impl LauncherView {
     }
 
     /// (panel height, results-area height) for the current
-    /// query. Independent of the rendered slice: the row count
-    /// is always the full window and the section count is the
-    /// maximum over every renderable window (`max_sections`,
-    /// refreshed in `rebuild`), so the height is stable while
-    /// navigating and no slice can overflow the panel.
+    /// query, sized to the exact window being rendered (emoji
+    /// suggestions as one glyph row) so no blank space is left
+    /// below the last row. Height is stable while navigating
+    /// inside a window; it only changes when the window slides.
     fn layout_metrics(&self, cx: &Context<Self>) -> (f32, f32) {
         let q = self.input.read(cx).value().to_string();
         if q.trim().is_empty() && self.mode == Mode::Normal {
@@ -940,10 +933,30 @@ impl LauncherView {
                 + (grid_rows - 1) as f32 * ROW_GAP;
             return (HEADER_H + rows_h + PILL_ROW_H, rows_h);
         }
-        let rows = self.visible();
+        let start = self.window_start();
+        let end = (start + MAX_ROWS).min(self.hits.len());
+        let mut rows = 0usize;
+        let mut labels: Vec<&'static str> = Vec::new();
+        for h in &self.hits[start..end] {
+            if h.kind == "emoji" {
+                // One glyph row for the whole emoji run.
+                if labels.last() != Some(&"Emoji") {
+                    labels.push("Emoji");
+                    rows += 1;
+                }
+            } else {
+                labels.push(section_label(&h.kind));
+                rows += 1;
+            }
+        }
+        let sections = if self.clip_list_mode() {
+            0
+        } else {
+            section_count(&labels)
+        };
         (
-            panel_height(false, rows, self.max_sections),
-            rows_area_height(rows, self.max_sections),
+            panel_height(false, rows, sections),
+            rows_area_height(rows, sections),
         )
     }
 
@@ -1201,6 +1214,7 @@ impl Render for LauncherView {
         } else {
             self.hits.iter().skip(start).take(MAX_ROWS).collect()
         };
+        let mut emoji_row_done = false;
         for (vi, hit) in visible_hits.iter().enumerate() {
             let i = start + vi;
             let is_sel = i == selected;
@@ -1222,18 +1236,91 @@ impl Render for LauncherView {
                                 .child(
                                     svg()
                                         .path(section_icon(&hit.kind).to_string())
-                                        .size(px(14.0))
+                                        .size(px(16.0))
                                         .flex_shrink_0()
                                         .text_color(Hsla { a: 0.45, ..hsla(0.0, 0.0, 1.0, 1.0) }),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(12.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(faint())
                                         .child(label.to_string()),
                                 ),
                         ),
+                );
+            }
+            if hit.kind == "emoji" {
+                // Suggestions in mixed results: glyphs only, in
+                // one row, no titles or descriptions.
+                if emoji_row_done {
+                    continue;
+                }
+                emoji_row_done = true;
+                let mut cells =
+                    h_flex().h(px(ROW_H)).items_center().gap(px(6.0)).px(px(12.0));
+                for (ei, ehit) in visible_hits.iter().enumerate() {
+                    if ehit.kind != "emoji" {
+                        continue;
+                    }
+                    let gi = start + ei;
+                    let glyph = match &ehit.act {
+                        Act::CopyText(g) => g.clone(),
+                        _ => String::new(),
+                    };
+                    let ehit_click = (*ehit).clone();
+                    cells = cells.child(
+                        div()
+                            .id(SharedString::from(format!("emoji-suggest:{gi}")))
+                            .size(px(36.0))
+                            .rounded(px(12.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(gi == selected, |c| {
+                                c.bg(Hsla { a: 0.13, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                            })
+                            .when(gi != selected && self.hovered == Some(gi), |c| {
+                                c.bg(Hsla { a: 0.28, ..hsla(0.0, 0.0, 0.0, 1.0) })
+                            })
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.selected = gi;
+                                    this.activate(ehit_click.clone(), window, cx);
+                                }),
+                            )
+                            .on_hover(cx.listener(move |this, _, _, cx| {
+                                if this.hovered != Some(gi) {
+                                    this.hovered = Some(gi);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .font_family("Noto Color Emoji")
+                                    .text_size(px(26.0))
+                                    .child(glyph),
+                            ),
+                    );
+                }
+                rows = rows.child(cells);
+                continue;
+            }
+            let mut text_col = v_flex()
+                .gap(px(1.0))
+                .min_w_0()
+                .child(title_element(&hit));
+            if !hit.sub.is_empty() {
+                text_col = text_col.child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(muted())
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(hit.sub.clone()),
                 );
             }
             let hit_click = hit.clone();
@@ -1258,20 +1345,7 @@ impl Render for LauncherView {
                     }
                 }))
                 .child(tile(&hit, &self.icon_cache))
-                .child(
-                    v_flex()
-                        .gap(px(1.0))
-                        .min_w_0()
-                        .child(title_element(&hit))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(muted())
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .child(hit.sub.clone()),
-                        ),
-                );
+                .child(text_col);
             let mut row = row;
             if hit.kind == "file" {
                 // Drag out to any app (browser upload fields,
@@ -1405,7 +1479,7 @@ impl Render for LauncherView {
                         .child(pill(
                             cx,
                             "Clipboard",
-                            "icons/huge/clipboard.svg",
+                            "icons/huge/task-01.svg",
                             Mode::Clipboard,
                             self.mode == Mode::Clipboard,
                         ))
