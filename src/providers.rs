@@ -6,6 +6,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::collections::HashSet;
 use std::sync::mpsc;
 
 // ------------------------------------------------------------ index
@@ -95,13 +96,20 @@ fn build_index() -> Index {
 /// non-empty (one folder per line, `#` comments, `~/` expands
 /// to home), otherwise the home folder alone. Roots are walked
 /// independently, so depth is relative to the chosen root.
-fn search_roots(home: &Path) -> Vec<PathBuf> {
+fn search_roots_cfg_path(home: &Path) -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|b| !b.is_empty())
         .map(PathBuf::from)
-        .filter(|b| !b.as_os_str().is_empty())
         .unwrap_or_else(|| home.join(".config"));
-    let cfg = base.join("keybeam").join("folders.txt");
-    if let Ok(text) = std::fs::read_to_string(&cfg) {
+    base.join("keybeam").join("folders.txt")
+}
+
+fn search_roots(home: &Path) -> Vec<PathBuf> {
+    search_roots_at(home, &search_roots_cfg_path(home))
+}
+
+fn search_roots_at(home: &Path, cfg: &Path) -> Vec<PathBuf> {
+    if let Ok(text) = std::fs::read_to_string(cfg) {
         let roots = parse_search_roots(&text, home);
         if !roots.is_empty() {
             return roots;
@@ -127,6 +135,137 @@ fn parse_search_roots(text: &str, home: &Path) -> Vec<PathBuf> {
             Some(if path.is_absolute() { path } else { home.join(path) })
         })
         .collect()
+}
+
+/// Immediate subdirectories of home (hidden ones excluded),
+/// sorted by path. These are the candidates the visual
+/// folder picker offers.
+fn folder_candidates(home: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let named = p
+                .file_name()
+                .map(|n| !n.to_string_lossy().starts_with('.'))
+                .unwrap_or(false);
+            named && p.is_dir()
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Which candidates the effective search roots cover: the
+/// implicit home root covers all of them; an explicit root
+/// covers its candidate (and roots nested under a candidate
+/// mark that candidate, since the candidate is partly scanned).
+fn checked_candidates(
+    home: &Path,
+    cfg: &Path,
+    candidates: &[PathBuf],
+) -> HashSet<PathBuf> {
+    let roots = search_roots_at(home, cfg);
+    candidates
+        .iter()
+        .filter(|c| {
+            roots
+                .iter()
+                .any(|r| *c == r || c.starts_with(r) || r.starts_with(c))
+        })
+        .cloned()
+        .collect()
+}
+
+fn folder_picker_hits_at(q: &str, home: &Path, cfg: &Path) -> Vec<Hit> {
+    let candidates = folder_candidates(home);
+    let checked = checked_candidates(home, cfg, &candidates);
+    let ql = q.trim().to_lowercase();
+    candidates
+        .into_iter()
+        .filter_map(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string());
+            let (include, ranges) = if ql.is_empty() {
+                (true, Vec::new())
+            } else if let Some((_, r)) = match_score(q.trim(), &name) {
+                (true, r)
+            } else if path.to_string_lossy().to_lowercase().contains(&ql) {
+                (true, Vec::new())
+            } else {
+                (false, Vec::new())
+            };
+            if !include {
+                return None;
+            }
+            let mut hit = Hit::new(
+                name,
+                path.to_string_lossy().to_string(),
+                "folderpick",
+                Act::ToggleFolder(path.clone()),
+            );
+            hit.checked = checked.contains(&path);
+            hit.title_matches = ranges;
+            Some(hit)
+        })
+        .collect()
+}
+
+/// Visual folder picker rows: home subfolders with checkbox
+/// state from the current `folders.txt` configuration.
+pub fn folder_picker_hits(q: &str) -> Vec<Hit> {
+    let home = home_dir();
+    let cfg = search_roots_cfg_path(&home);
+    folder_picker_hits_at(q, &home, &cfg)
+}
+
+fn write_search_roots_at(cfg: &Path, roots: &[PathBuf]) {
+    if let Some(dir) = cfg.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut text = roots
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    let _ = std::fs::write(cfg, text);
+}
+
+/// Toggle one candidate folder in the persisted selection:
+/// writes the new explicit root list to `folders.txt`
+/// immediately and returns it. Unchecking every folder
+/// writes an empty list (search then falls back to home,
+/// matching the pre-picker semantics).
+fn toggle_search_folder_at(home: &Path, cfg: &Path, folder: &Path) -> Vec<PathBuf> {
+    let candidates = folder_candidates(home);
+    let mut checked = checked_candidates(home, cfg, &candidates);
+    if checked.contains(folder) {
+        checked.remove(folder);
+    } else {
+        checked.insert(folder.to_path_buf());
+    }
+    let roots: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|c| checked.contains(*c))
+        .cloned()
+        .collect();
+    write_search_roots_at(cfg, &roots);
+    roots
+}
+
+/// Toggle a folder in the user's persisted search folders.
+pub fn toggle_search_folder(folder: &Path) -> Vec<PathBuf> {
+    let home = home_dir();
+    let cfg = search_roots_cfg_path(&home);
+    toggle_search_folder_at(&home, &cfg, folder)
 }
 
 /// Score points lost per directory level below the search root.
@@ -837,6 +976,8 @@ pub enum Act {
     CopyClip(usize),
     OpenUrl(String),
     Sys(&'static str),
+    /// Pick/unpick a search folder (visual folder picker).
+    ToggleFolder(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -854,6 +995,8 @@ pub struct Hit {
     /// to the generic glyph tile on any decode failure.
     pub thumb: Option<PathBuf>,
     pub is_dir: bool,
+    /// Picker checkbox state for folderpick hits.
+    pub checked: bool,
     /// Byte ranges in `title` matched by the query, for highlight
     /// rendering. Empty when the query matched only a fallback field
     /// (Exec basename or system-action keywords) or not at all.
@@ -862,7 +1005,7 @@ pub struct Hit {
 
 impl Hit {
     fn new(title: String, sub: String, kind: &'static str, act: Act) -> Self {
-        Self { title, sub, kind, act, icon: None, thumb: None, is_dir: false, title_matches: Vec::new() }
+        Self { title, sub, kind, act, icon: None, thumb: None, is_dir: false, checked: false, title_matches: Vec::new() }
     }
 }
 
@@ -880,6 +1023,7 @@ pub const SYS_ACTIONS: &[SysAction] = &[
     SysAction { id: "screenshot", title: "Take screenshot", sub: "Select an area to capture", keywords: "screenshot screen capture photo" },
     SysAction { id: "terminal", title: "Open terminal", sub: "Launch a terminal window", keywords: "terminal shell console" },
     SysAction { id: "settings", title: "Open Settings", sub: "GNOME Settings", keywords: "settings preferences config" },
+    SysAction { id: "folders", title: "Search folders…", sub: "Pick which folders file search scans", keywords: "folders search folders pick select folders.txt restrict" },
     SysAction { id: "wifi", title: "Toggle Wi-Fi", sub: "Turn Wi-Fi on or off", keywords: "wifi wireless network internet" },
     SysAction { id: "bluetooth", title: "Toggle Bluetooth", sub: "Turn Bluetooth on or off", keywords: "bluetooth wireless pair" },
     SysAction { id: "logout", title: "Log out", sub: "End this session", keywords: "logout logoff sign out session" },
@@ -1752,6 +1896,9 @@ pub fn execute(act: &Act, index: &Index) {
             spawn_detached("xdg-open", &[url]);
         }
         Act::Sys(id) => run_sys(id),
+        // Handled in the view (persist + rescan + stay open);
+        // reaching execute means it was never activated there.
+        Act::ToggleFolder(_) => {}
     }
 }
 
@@ -2142,6 +2289,48 @@ mod tests {
         let bare = build_hits("emoji ", &Index::default());
         assert!(bare.len() > 3000, "full collection, got {}", bare.len());
         assert!(bare.iter().all(|h| h.kind == "emoji"));
+    }
+
+    #[test]
+    fn folder_picker_toggle_persists_and_recomputes() {
+        let base = std::env::temp_dir().join(format!(
+            "keybeam-folder-picker-test-{}",
+            std::process::id()
+        ));
+        let home = base.join("home");
+        let cfg = base.join("cfg").join("folders.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["Documents", "Downloads", ".hidden"] {
+            std::fs::create_dir_all(home.join(d)).expect("mkdir");
+        }
+        std::fs::write(home.join("plain.txt"), b"x").expect("file");
+
+        // No config yet: implicit home root, all candidates on.
+        let hits = folder_picker_hits_at("", &home, &cfg);
+        assert_eq!(hits.len(), 2, "hidden dir and plain file excluded");
+        assert!(hits.iter().all(|h| h.checked));
+
+        // Uncheck Downloads: explicit list persists without it.
+        let roots = toggle_search_folder_at(&home, &cfg, &home.join("Downloads"));
+        assert_eq!(roots, vec![home.join("Documents")]);
+        let text = std::fs::read_to_string(&cfg).expect("cfg written");
+        assert!(text.contains("Documents"));
+        assert!(!text.contains("Downloads"));
+        let hits = folder_picker_hits_at("", &home, &cfg);
+        let dl = hits.iter().find(|h| h.title == "Downloads").expect("dl");
+        assert!(!dl.checked);
+        assert!(hits.iter().find(|h| h.title == "Documents").expect("doc").checked);
+
+        // Query filters by name.
+        let hits = folder_picker_hits_at("docu", &home, &cfg);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Documents");
+
+        // Re-check Downloads restores the full list.
+        let roots = toggle_search_folder_at(&home, &cfg, &home.join("Downloads"));
+        assert_eq!(roots.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
