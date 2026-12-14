@@ -1525,11 +1525,7 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
 fn app_hit(i: usize, app: &AppEntry, title_matches: Vec<(usize, usize)>) -> Hit {
     let mut hit = Hit::new(
         app.name.clone(),
-        if app.terminal {
-            "Application — opens in a terminal".into()
-        } else {
-            "Application".into()
-        },
+        String::new(),
         "app",
         Act::LaunchApp(i),
     );
