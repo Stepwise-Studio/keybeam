@@ -238,17 +238,21 @@ async fn toggle_window(
         options.focus = true;
         options.show = true;
         options.app_id = Some("keybeam".into());
-        // Open compact (search row only). Anchor the top edge near
-        // 35% of screen height (Keybeam/Raycast placement) by
-        // offsetting down from where a centred 600px window would
-        // start, so later resizes grow downward. Resizing during
-        // window construction fights the first Wayland configure,
-        // so the compact size goes in the initial bounds instead.
+        // Open at the panel's true maximum height. The
+        // compositor centres the initial window, so the panel
+        // top after the first-tick shrink is the centred tall
+        // window's top: known, and high enough that even the
+        // tallest result set (8 rows, 6 sections) cannot reach
+        // the bottom edge. Resizing during window construction
+        // fights the first Wayland configure, so the maximum
+        // size goes in the initial bounds and the poll loop
+        // shrinks to compact on its first tick.
         let win_w = view::WINDOW_W + 2.0 * view::WINDOW_INSET;
-        let anchored = Bounds::centered(None, size(px(win_w), px(600.0)), cx);
+        let tall_h = view::max_window_height();
+        let anchored = Bounds::centered(None, size(px(win_w), px(tall_h)), cx);
         let bounds = Bounds {
-            origin: point(anchored.origin.x, anchored.origin.y + px(80.0)),
-            size: size(px(win_w), px(view::desired_height(true, 0, 0) + view::SPAWN_EXTRA_H)),
+            origin: anchored.origin,
+            size: size(px(win_w), px(tall_h)),
         };
         options.window_bounds = Some(WindowBounds::Windowed(bounds));
         gpui_kit::open_window(options, cx, move |window, cx| {
