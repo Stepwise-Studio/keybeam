@@ -1371,6 +1371,18 @@ pub fn clip_search(rest: &str) -> Vec<Hit> {
     out
 }
 
+/// True when the query reads as a numeric expression (digits
+/// and arithmetic symbols only, with at least one digit). Such
+/// queries lead with the calculator result instead of burying
+/// it under filename matches like "Screenshot ... 14-55-56".
+fn is_numeric_query(q: &str) -> bool {
+    let t = q.trim();
+    !t.is_empty()
+        && t.chars().any(|c| c.is_ascii_digit())
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '*' | '/' | '(' | ')' | '%' | '^' | ',' | ' ' | '\t'))
+}
+
 pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
     let q = query.trim();
     let mut hits: Vec<Hit> = Vec::new();
@@ -1524,7 +1536,12 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
     }
 
     // Section order: Applications, Files, Calculator, Emoji,
-    // Actions, Web.
+    // Actions, Web — except numeric queries, where the
+    // calculator result leads as the primary hit.
+    let mut calc_hit = calc_hit;
+    if calc_hit.is_some() && is_numeric_query(q) {
+        hits.push(calc_hit.take().expect("checked is_some"));
+    }
     hits.extend(app_hits);
     hits.extend(file_hits);
     if let Some(c) = calc_hit {
@@ -2073,6 +2090,24 @@ mod tests {
         let bare = build_hits("emoji ", &Index::default());
         assert!(bare.len() > 3000, "full collection, got {}", bare.len());
         assert!(bare.iter().all(|h| h.kind == "emoji"));
+    }
+
+    #[test]
+    fn numeric_query_leads_with_calculator() {
+        let mut idx = Index::default();
+        idx.files.push(FileEntry {
+            name: "Screenshot 4-5 backup.png".into(),
+            path: PathBuf::from("/tmp/Screenshot 4-5 backup.png"),
+            is_dir: false,
+        });
+        let hits = build_hits("4-5", &idx);
+        assert_eq!(hits.first().map(|h| h.kind), Some("calc"));
+        assert!(hits.iter().any(|h| h.kind == "file"), "file still listed after calc");
+        assert!(is_numeric_query("4-5"));
+        assert!(is_numeric_query("(2+3) * 4"));
+        assert!(!is_numeric_query("hello"));
+        assert!(!is_numeric_query(""));
+        assert!(!is_numeric_query("---"));
     }
 
     #[test]

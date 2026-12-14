@@ -19,8 +19,8 @@ const HUGE: &[(&str, &[u8])] = &[
     ("file-01", include_bytes!("../assets/icons/huge/file-01.svg")),
     ("file-image", include_bytes!("../assets/icons/huge/file-image.svg")),
     (
-        "calculator-01",
-        include_bytes!("../assets/icons/huge/calculator-01.svg"),
+        "calculator",
+        include_bytes!("../assets/icons/huge/calculator.svg"),
     ),
     ("globe", include_bytes!("../assets/icons/huge/globe.svg")),
     ("moon-02", include_bytes!("../assets/icons/huge/moon-02.svg")),

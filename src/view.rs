@@ -255,7 +255,7 @@ fn kind_icon(hit: &Hit) -> &'static str {
                 "icons/huge/file-01.svg"
             }
         }
-        Act::CopyText(_) => "icons/huge/calculator-01.svg",
+        Act::CopyText(_) => "icons/huge/calculator.svg",
         Act::OpenUrl(_) => "icons/huge/globe.svg",
         Act::CopyClip(_) => "icons/huge/clipboard.svg",
     }
@@ -292,7 +292,7 @@ fn section_icon(kind: &str) -> &'static str {
     match kind {
         "app" => "icons/huge/app-store.svg",
         "file" => "icons/huge/folder-01.svg",
-        "calc" => "icons/huge/calculator-01.svg",
+        "calc" => "icons/huge/calculator.svg",
         "sys" => "icons/huge/zap.svg",
         "emoji" => "icons/huge/smile.svg",
         "clip" => "icons/huge/clipboard.svg",
