@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
-use view::{CloseLauncher, LauncherView, SelectDown, SelectUp};
+use view::{CloseLauncher, LauncherView, SelectDown, SelectLeft, SelectRight, SelectUp};
 
 #[derive(Debug)]
 enum DaemonMsg {
@@ -318,6 +318,8 @@ fn run_daemon(show_on_start: bool) {
                 KeyBinding::new("escape", CloseLauncher, Some("Keybeam")),
                 KeyBinding::new("up", SelectUp, Some("Keybeam")),
                 KeyBinding::new("down", SelectDown, Some("Keybeam")),
+                KeyBinding::new("left", SelectLeft, Some("Keybeam")),
+                KeyBinding::new("right", SelectRight, Some("Keybeam")),
                 // The Input element owns a deeper "Input" key context
                 // and swallows up/down for caret movement without
                 // propagating, so the Keybeam-context bindings never
@@ -325,6 +327,8 @@ fn run_daemon(show_on_start: bool) {
                 // depth-first dispatch then resolves these first.
                 KeyBinding::new("up", SelectUp, Some("Input")),
                 KeyBinding::new("down", SelectDown, Some("Input")),
+                KeyBinding::new("left", SelectLeft, Some("Input")),
+                KeyBinding::new("right", SelectRight, Some("Input")),
             ]);
             let slot2 = slot.clone();
             let shared2 = shared_index.clone();

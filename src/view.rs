@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-gpui_kit::actions!(keybeam, [CloseLauncher, SelectUp, SelectDown]);
+gpui_kit::actions!(keybeam, [CloseLauncher, SelectUp, SelectDown, SelectLeft, SelectRight]);
 
 pub(crate) const MAX_ROWS: usize = 8;
 /// Pure-emoji mode renders a glyph grid instead of list rows.
@@ -76,6 +76,26 @@ pub(crate) fn desired_height(query_empty: bool, visible_rows: usize, sections: u
 /// Move the selection by `delta`, clamped at both ends: pressing
 /// up at the top or down at the bottom stays put (no wrap-around
 /// jump from one end of the list to the other).
+/// Inclusive [start, end] index range of the contiguous
+/// `kind` run containing `i` (the whole list when `i` is out of
+/// range or its kind differs). Used to keep sideways arrow
+/// movement inside the emoji suggestion row.
+pub(crate) fn kind_run_bounds(kinds: &[&str], i: usize) -> (usize, usize) {
+    if kinds.is_empty() || i >= kinds.len() {
+        return (0, kinds.len().saturating_sub(1));
+    }
+    let kind = kinds[i];
+    let mut lo = i;
+    while lo > 0 && kinds[lo - 1] == kind {
+        lo -= 1;
+    }
+    let mut hi = i;
+    while hi + 1 < kinds.len() && kinds[hi + 1] == kind {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
 pub(crate) fn clamp_selection(selected: usize, delta: i32, total: usize) -> usize {
     if total == 0 {
         return 0;
@@ -1059,6 +1079,54 @@ impl LauncherView {
         }
     }
 
+    /// Left/right arrows: inside the emoji suggestion row (or
+    /// the full emoji grid) they step sideways across glyphs,
+    /// clamped to the emoji run. Everywhere else they keep
+    /// their normal text-caret meaning in the search field.
+    fn move_selection_horizontal(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.hits.is_empty() {
+            return;
+        }
+        let i = self.selected.min(self.hits.len() - 1);
+        let in_grid = self.emoji_grid_mode();
+        let on_emoji = self.hits[i].kind == "emoji";
+        if !in_grid && !on_emoji {
+            self.input.update(cx, |state, cx| {
+                let value = state.value().to_string();
+                let range = state.selected_range();
+                let cur = if delta < 0 { range.start } else { range.end };
+                let cur = cur.min(value.len());
+                let next = if delta < 0 {
+                    value[..cur]
+                        .char_indices()
+                        .next_back()
+                        .map(|(ix, _)| ix)
+                        .unwrap_or(0)
+                } else {
+                    value[cur..]
+                        .char_indices()
+                        .nth(1)
+                        .map(|(ix, _)| cur + ix)
+                        .unwrap_or(value.len())
+                };
+                state.set_selected_range(next..next, cx);
+            });
+            return;
+        }
+        let (lo, hi) = if in_grid {
+            (0, self.hits.len() - 1)
+        } else {
+            let kinds: Vec<&str> = self.hits.iter().map(|h| h.kind).collect();
+            kind_run_bounds(&kinds, i)
+        };
+        let next = (i as i32 + delta).clamp(lo as i32, hi as i32) as usize;
+        if next != self.selected {
+            self.selected = next;
+            self.hovered = None;
+            cx.notify();
+        }
+    }
+
     /// Start fresh on (re)open via the daemon toggle: clear the
     /// query, rebuild (which also restores the compact height),
     /// and put keyboard focus back in the search input.
@@ -1592,6 +1660,12 @@ impl Render for LauncherView {
             .on_action(cx.listener(|this, _: &SelectDown, _, cx| {
                 this.move_selection(1, cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| {
+                this.move_selection_horizontal(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| {
+                this.move_selection_horizontal(1, cx);
+            }))
             .child(panel)
     }
 }
@@ -1679,6 +1753,16 @@ mod tests {
     fn selection_out_of_range_clamps_into_list() {
         assert_eq!(clamp_selection(99, 1, 5), 4);
         assert_eq!(clamp_selection(99, -1, 5), 3);
+    }
+
+    #[test]
+    fn kind_run_bounds_finds_emoji_run() {
+        let kinds = ["file", "emoji", "emoji", "emoji", "web"];
+        assert_eq!(super::kind_run_bounds(&kinds, 2), (1, 3));
+        assert_eq!(super::kind_run_bounds(&kinds, 1), (1, 3));
+        assert_eq!(super::kind_run_bounds(&kinds, 3), (1, 3));
+        assert_eq!(super::kind_run_bounds(&kinds, 0), (0, 0));
+        assert_eq!(super::kind_run_bounds(&[], 0), (0, 0));
     }
 
     #[test]
