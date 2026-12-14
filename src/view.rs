@@ -1652,7 +1652,50 @@ impl Render for LauncherView {
                                         .text_color(faint())
                                         .child(label.to_string()),
                                 ),
-                        ),
+                        )
+                        .child(div().flex_1())
+                        .when(label == "Files & Folders", |el| {
+                            // Manage capsule: opens the visual
+                            // folder picker right where file
+                            // results appear, so unwanted trees
+                            // can be excluded in place.
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded_full()
+                                    .bg(Hsla { a: 0.12, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.mode = Mode::Folders;
+                                            this.input.update(cx, |state, cx| {
+                                                state.set_value("", window, cx)
+                                            });
+                                            this.rebuild(window, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path("icons/huge/settings-01.svg".to_string())
+                                            .size(px(12.0))
+                                            .flex_shrink_0()
+                                            .text_color(Hsla { a: 0.75, ..hsla(0.0, 0.0, 1.0, 1.0) }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Hsla { a: 0.85, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                                            .child("Manage"),
+                                    ),
+                            )
+                        }),
                 );
             }
             if hit.kind == "emoji" {
