@@ -226,6 +226,21 @@ fn folder_picker_hits_at(
                 Act::NavigateFolder(parent.to_path_buf()),
             ));
         }
+        // The browsed folder itself is selectable too (home
+        // included): toggling it toggles its whole subtree.
+        let self_name = current
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| current.to_string_lossy().to_string());
+        let mut self_hit = Hit::new(
+            self_name,
+            current.to_string_lossy().to_string(),
+            "folderpick",
+            Act::ToggleFolder(current.to_path_buf()),
+        );
+        self_hit.checked = folder_checked(current, &roots, &excludes);
+        self_hit.partial = folder_partial(current, &roots, &excludes);
+        hits.push(self_hit);
     }
     for path in folder_children(current) {
         let name = path
@@ -310,6 +325,14 @@ fn toggle_search_folder_at(
         if !roots.iter().any(|r| folder.starts_with(r)) {
             roots.push(folder.to_path_buf());
         }
+    }
+    // An empty root list would fall back to the implicit home
+    // root on the next read, resurrecting unticked folders.
+    // Persist a root exclusion instead: everything stays
+    // unticked until the user checks something again (which
+    // clears the "/" exclusion as an ancestor).
+    if roots.is_empty() && !excludes.iter().any(|e| e.as_os_str() == "/") {
+        excludes.push(PathBuf::from("/"));
     }
     roots.sort();
     roots.dedup();
@@ -2376,11 +2399,13 @@ mod tests {
         std::fs::write(home.join("Downloads/keep.txt"), b"x").expect("keep file");
 
         // No config: implicit home root. Home level shows the
-        // parent row plus both top folders, all checked;
-        // hidden dir and plain file excluded.
+        // parent row, the home self row, and both top folders,
+        // all checked; hidden dir and plain file excluded.
         let hits = folder_picker_hits_at("", &home, &cfg, &home);
         assert_eq!(hits[0].title, "..");
-        assert_eq!(hits.len(), 3);
+        assert_eq!(hits.len(), 4);
+        assert_eq!(hits[1].title, "home");
+        assert!(hits[1].checked);
         assert!(hits.iter().filter(|h| h.kind == "folderpick").all(|h| h.checked));
 
         // Uncheck Downloads under the implicit home root:
@@ -2439,6 +2464,24 @@ mod tests {
         let (r, e) = parse_search_scope("~/Documents\n-~/Downloads\n# note\n", &home);
         assert_eq!(r, vec![home.join("Documents")]);
         assert_eq!(e, vec![home.join("Downloads")]);
+
+        // Unticking home itself persists: empty roots become
+        // a "/" exclusion instead of resurrecting implicit home.
+        write_search_scope_at(&cfg, &[], &[]);
+        let (roots, excludes) = toggle_search_folder_at(&home, &cfg, &home);
+        assert!(roots.is_empty());
+        assert_eq!(excludes, vec![PathBuf::from("/")]);
+        let hits = folder_picker_hits_at("", &home, &cfg, &home);
+        assert!(!hits[1].checked, "home self row unticked");
+        assert!(hits.iter().filter(|h| h.kind == "folderpick").all(|h| !h.checked));
+        // Checking Documents clears the "/" exclusion; the
+        // implicit home root covers it again.
+        let (roots, excludes) =
+            toggle_search_folder_at(&home, &cfg, &home.join("Documents"));
+        assert_eq!(roots, vec![home.to_path_buf()]);
+        assert!(excludes.is_empty());
+        let hits = folder_picker_hits_at("", &home, &cfg, &home);
+        assert!(hits.iter().find(|h| h.title == "Documents").expect("doc3").checked);
 
         let _ = std::fs::remove_dir_all(&base);
     }
