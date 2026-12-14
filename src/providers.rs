@@ -1036,6 +1036,37 @@ pub struct ClipHistory {
 
 pub const CLIP_CAP: usize = 5;
 
+/// The last text WE wrote to the clipboard (emoji/calc copy or
+/// a restored history entry). Capture must not mistake it for a
+/// fresh user copy on the next open: peeking keeps it ignored
+/// while the clipboard still holds it, and the first different
+/// capture clears it. Images need no registry: stored images
+/// dedupe by content hash in `push_image`.
+fn self_write() -> &'static std::sync::Mutex<Option<String>> {
+    static SELF: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    SELF.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub fn note_self_write(text: &str) {
+    if let Ok(mut g) = self_write().lock() {
+        *g = Some(text.to_string());
+    }
+}
+
+pub fn is_self_write(text: &str) -> bool {
+    self_write()
+        .lock()
+        .map(|g| g.as_deref() == Some(text))
+        .unwrap_or(false)
+}
+
+pub fn clear_self_write() {
+    if let Ok(mut g) = self_write().lock() {
+        *g = None;
+    }
+}
+
 pub fn clip_history() -> &'static std::sync::Arc<std::sync::Mutex<ClipHistory>> {
     static HIST: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<ClipHistory>>> =
         std::sync::OnceLock::new();
@@ -2042,6 +2073,16 @@ mod tests {
         let bare = build_hits("emoji ", &Index::default());
         assert!(bare.len() > 3000, "full collection, got {}", bare.len());
         assert!(bare.iter().all(|h| h.kind == "emoji"));
+    }
+
+    #[test]
+    fn self_write_peek_and_clear() {
+        note_self_write("self-write-probe");
+        assert!(is_self_write("self-write-probe"));
+        assert!(is_self_write("self-write-probe"), "peek must not consume");
+        assert!(!is_self_write("someone else"));
+        clear_self_write();
+        assert!(!is_self_write("self-write-probe"));
     }
 
     #[test]

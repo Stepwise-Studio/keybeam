@@ -313,11 +313,36 @@ fn capture_clipboard_item(item: &ClipboardItem) {
                 guard.push_image(&img.bytes);
             }
             ClipboardEntry::String(s) => {
-                guard.push_text(s.text());
+                let text = s.text();
+                if crate::providers::is_self_write(&text) {
+                    // Our own emoji/calc copy or restored entry:
+                    // not a new item, do not re-add or reorder.
+                } else {
+                    crate::providers::clear_self_write();
+                    guard.push_text(&text);
+                }
             }
             ClipboardEntry::ExternalPaths(_) => {}
         }
     }
+}
+
+/// Best-effort direct paste: after the panel closes and focus
+/// returns to the previous app, type the text there with wtype
+/// where the compositor supports virtual keyboards. The
+/// clipboard write has already happened, so where this is not
+/// possible (GNOME, or wtype missing) the copy is the fallback
+/// and the user pastes with Ctrl+V as before.
+fn try_direct_paste(text: String) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::process::Command::new("wtype")
+            .args(["--", &text])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
 }
 
 /// Capture whatever is on the clipboard right now. Called
@@ -1191,7 +1216,9 @@ impl LauncherView {
                 .unwrap_or_default();
             match snap.get(*i) {
                 Some(ClipEntry::Text(t)) => {
+                    crate::providers::note_self_write(t);
                     cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
+                    try_direct_paste(t.clone());
                     self.close_now(window);
                 }
                 Some(ClipEntry::Image { png, .. }) => {
@@ -1211,7 +1238,9 @@ impl LauncherView {
             if hit.kind == "emoji" {
                 crate::providers::record_emoji_use(text);
             }
+            crate::providers::note_self_write(text);
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            try_direct_paste(text.clone());
             self.close_now(window);
             return;
         }
