@@ -2076,6 +2076,36 @@ mod tests {
     }
 
     #[test]
+    fn file_hits_open_never_copy() {
+        // Guard for the paste-or-copy work: file/folder hits
+        // must stay OpenFile so Enter opens them and the
+        // direct-paste path can never type a path anywhere.
+        let mut idx = Index::default();
+        idx.files.push(FileEntry {
+            name: "notes.txt".into(),
+            path: PathBuf::from("/tmp/notes.txt"),
+            is_dir: false,
+        });
+        idx.files.push(FileEntry {
+            name: "projects".into(),
+            path: PathBuf::from("/tmp/projects"),
+            is_dir: true,
+        });
+        for q in ["notes", "projects"] {
+            let hits = build_hits(q, &idx);
+            let files: Vec<_> = hits.iter().filter(|h| h.kind == "file").collect();
+            assert!(!files.is_empty(), "expected a file hit for {q}");
+            assert!(
+                files.iter().all(|h| matches!(h.act, Act::OpenFile(_))),
+                "file hits for {q} must open, never copy: {files:?}",
+            );
+        }
+        // And the paste-eligible kinds stay copy-based.
+        let emoji = build_hits("emoji grin", &Index::default());
+        assert!(emoji.iter().all(|h| matches!(h.act, Act::CopyText(_))));
+    }
+
+    #[test]
     fn self_write_peek_and_clear() {
         note_self_write("self-write-probe");
         assert!(is_self_write("self-write-probe"));

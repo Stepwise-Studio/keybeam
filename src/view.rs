@@ -1204,6 +1204,14 @@ impl LauncherView {
 
     fn activate(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
         let act = hit.act.clone();
+        // Files/folders always open, never copy or paste:
+        // direct-paste lives only in the copy branches below.
+        if let Act::OpenFile(_) = &act {
+            let index = self.index.clone();
+            self.close_now(window);
+            std::thread::spawn(move || execute(&act, &index));
+            return;
+        }
         // Copy actions must write through GPUI while this window
         // is still focused (Wayland write needs focus + a fresh
         // input serial) and before it is removed. The external
