@@ -1931,9 +1931,9 @@ mod tests {
 
     #[test]
     fn desired_height_cases() {
-        use crate::view::{desired_height, HEADER_H, ROW_H, SECTION_H};
-        // Empty query: search row only.
-        assert_eq!(desired_height(true, 0, 0), HEADER_H + 40.0);
+        use crate::view::{desired_height, HEADER_H, PILL_ROW_H, ROW_H, SECTION_H};
+        // Empty query: search row plus pill bar.
+        assert_eq!(desired_height(true, 0, 0), HEADER_H + PILL_ROW_H + 40.0);
         // Each result row adds exactly one row height (+gap).
         let one = desired_height(false, 1, 0);
         let two = desired_height(false, 2, 0);

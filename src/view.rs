@@ -63,7 +63,7 @@ pub(crate) fn rows_area_height(visible_rows: usize, sections: usize) -> f32 {
 
 pub(crate) fn panel_height(query_empty: bool, visible_rows: usize, sections: usize) -> f32 {
     if query_empty {
-        HEADER_H
+        HEADER_H + PILL_ROW_H
     } else {
         HEADER_H + rows_area_height(visible_rows, sections) + PILL_ROW_H
     }
@@ -306,8 +306,30 @@ fn capture_clipboard_now(cx: &mut Context<LauncherView>) {
     }
 }
 
-/// One footer pill (Clipboard / Emoji). Clicking inserts its
-/// search prefix into the input and rebuilds results.
+/// Newest GNOME screenshot file in ~/Pictures, if any. Takes
+/// screenshots land there and on the clipboard; the file is the
+/// reliable copy when the clipboard offer arrives late.
+fn newest_screenshot() -> Option<(PathBuf, std::time::SystemTime)> {
+    let dir = std::env::home_dir()?.join("Pictures");
+    let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
+    for entry in std::fs::read_dir(&dir).ok()? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("Screenshot") || !name.ends_with(".png") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(mtime) = meta.modified() else { continue };
+        if best.as_ref().is_none_or(|(_, t)| mtime > *t) {
+            best = Some((entry.path(), mtime));
+        }
+    }
+    best
+}
+
+/// One footer pill (Clipboard / Emoji). Clicking switches the
+/// panel mode (and a second click switches back off).
 fn pill(
     cx: &mut Context<LauncherView>,
     label: &'static str,
@@ -613,6 +635,10 @@ pub struct LauncherView {
     /// least once; guards against closing on a transient
     /// inactive report during spawn.
     seen_active: bool,
+    /// Newest ~/Pictures screenshot already folded into the
+    /// clipboard history. Starts empty so a just-taken
+    /// screenshot is picked up by the poll loop at open.
+    last_screenshot: Option<(PathBuf, std::time::SystemTime)>,
     closed: bool,
     /// Fade-out in progress: render switches the panel to the
     /// closing animation and `close` removes the window when it
@@ -666,6 +692,7 @@ impl LauncherView {
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.seen_active = true;
+                capture_clipboard_now(cx);
             } else if this.seen_active && !this.closed {
                 this.close(window, cx);
             }
@@ -678,6 +705,7 @@ impl LauncherView {
             max_sections: Self::stable_max_sections(&hits),
             hits,
             seen_active,
+            last_screenshot: None,
             closed: false,
             closing: false,
             selected: 0,
@@ -732,6 +760,18 @@ impl LauncherView {
                                 ));
                             }
                         }
+                        // Fresh clipboard/screenshot arrivals
+                        // refresh the list in place.
+                        if this.capture_clipboard_changed(cx)
+                            || this.capture_screenshot_changed()
+                        {
+                            let sel = this.selected;
+                            this.rebuild(window, cx);
+                            if !this.hits.is_empty() {
+                                this.selected = sel.min(this.hits.len() - 1);
+                            }
+                            cx.notify();
+                        }
                         // A link favicon may land after the
                         // first render; pick it up on the next
                         // tick instead of waiting for a retype.
@@ -772,6 +812,67 @@ impl LauncherView {
         let labels: Vec<&'static str> =
             hits.iter().map(|hit| section_label(&hit.kind)).collect();
         max_sections_in_window(&labels, MAX_ROWS)
+    }
+
+    /// Re-read the clipboard and report whether history changed.
+    /// The read at open can beat the selection offer for a
+    /// just-copied item (screenshots above all), so the poll
+    /// loop re-checks while the panel is up.
+    fn capture_clipboard_changed(&mut self, cx: &mut Context<Self>) -> bool {
+        fn keys(
+            snap: &[crate::providers::ClipEntry],
+        ) -> Vec<String> {
+            snap.iter()
+                .map(|e| match e {
+                    crate::providers::ClipEntry::Text(t) => format!("t:{t}"),
+                    crate::providers::ClipEntry::Image { png, .. } => {
+                        format!("i:{}", png.display())
+                    }
+                })
+                .collect()
+        }
+        let before = keys(
+            &crate::providers::clip_history()
+                .lock()
+                .map(|g| g.snapshot())
+                .unwrap_or_default(),
+        );
+        capture_clipboard_now(cx);
+        let after = keys(
+            &crate::providers::clip_history()
+                .lock()
+                .map(|g| g.snapshot())
+                .unwrap_or_default(),
+        );
+        before != after
+    }
+
+    /// Fold a brand-new ~/Pictures screenshot into clipboard
+    /// history. Only files newer than the last one seen at open
+    /// and under three minutes old count, so old screenshots
+    /// never flood the recent five.
+    fn capture_screenshot_changed(&mut self) -> bool {
+        let Some((path, mtime)) = newest_screenshot() else {
+            return false;
+        };
+        if self.last_screenshot.as_ref() == Some(&(path.clone(), mtime)) {
+            return false;
+        }
+        self.last_screenshot = Some((path.clone(), mtime));
+        let fresh = std::time::SystemTime::now()
+            .duration_since(mtime)
+            .map(|age| age < Duration::from_secs(180))
+            .unwrap_or(false);
+        if !fresh {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        crate::providers::clip_history()
+            .lock()
+            .map(|mut g| g.push_image(&bytes))
+            .unwrap_or(false)
     }
 
     fn rebuild(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -826,7 +927,7 @@ impl LauncherView {
     fn layout_metrics(&self, cx: &Context<Self>) -> (f32, f32) {
         let q = self.input.read(cx).value().to_string();
         if q.trim().is_empty() && self.mode == Mode::Normal {
-            return (HEADER_H, 0.0);
+            return (HEADER_H + PILL_ROW_H, 0.0);
         }
         if self.emoji_grid_mode() {
             // Grid: full pages of EMOJI_VISIBLE cells (or all
@@ -1276,8 +1377,9 @@ impl Render for LauncherView {
             .w(px(WINDOW_W))
             .h(px(panel_h))
             .rounded(px(22.0))
-            .border_1()
-            .border_color(Hsla { a: 0.07, ..hsla(0.0, 0.0, 1.0, 1.0) })
+            // No own border: the compositor shadow hugging the
+            // panel shape already defines the edge, and a border
+            // just inside it read as a second outline.
             .bg(Hsla { a: 0.85, ..hsla(0.0, 0.0, 0.05, 1.0) })
             .child(header);
 
@@ -1287,7 +1389,11 @@ impl Render for LauncherView {
             // exactly.
             let rows_h = rows_h;
             panel = panel
-                .child(div().h(px(rows_h)).flex_shrink_0().overflow_hidden().child(rows))
+                .child(div().h(px(rows_h)).flex_shrink_0().overflow_hidden().child(rows));
+        }
+        // The pill bar stays visible even on an empty search, so
+        // Clipboard and Emoji are always one click away.
+        panel = panel
                 .child(
                     h_flex()
                         .h(px(PILL_ROW_H))
@@ -1311,7 +1417,6 @@ impl Render for LauncherView {
                             self.mode == Mode::Emoji,
                         )),
                 );
-        }
 
         // Open and close mirror each other: a subtle scale with
         // the fade. GPUI divs have no transform API (only SVG and
