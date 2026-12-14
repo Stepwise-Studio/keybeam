@@ -6,7 +6,6 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::collections::HashSet;
 use std::sync::mpsc;
 
 // ------------------------------------------------------------ index
@@ -86,8 +85,11 @@ fn build_index() -> Index {
     apps.sort_by_key(|a| a.name.to_lowercase());
 
     let mut files = Vec::new();
-    for root in search_roots(&home) {
-        walk_home(&root, 0, &mut files);
+    let (roots, excludes) = search_scope_at(&home, &search_roots_cfg_path(&home));
+    for root in &roots {
+        if !is_excluded(root, &excludes) {
+            walk_home(root, 0, &mut files, &excludes);
+        }
     }
     Index { apps, files }
 }
@@ -109,39 +111,73 @@ fn search_roots(home: &Path) -> Vec<PathBuf> {
 }
 
 fn search_roots_at(home: &Path, cfg: &Path) -> Vec<PathBuf> {
+    search_scope_at(home, cfg).0
+}
+
+/// Effective scope: positive roots plus `-path` exclusions.
+/// A missing/empty config means the implicit home root with
+/// no exclusions; a config with only exclusions keeps the
+/// implicit home root so subtrees can be carved out of it.
+fn search_scope_at(home: &Path, cfg: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     if let Ok(text) = std::fs::read_to_string(cfg) {
-        let roots = parse_search_roots(&text, home);
-        if !roots.is_empty() {
-            return roots;
+        let (roots, excludes) = parse_search_scope(&text, home);
+        if !roots.is_empty() || !excludes.is_empty() {
+            let roots = if roots.is_empty() {
+                vec![home.to_path_buf()]
+            } else {
+                roots
+            };
+            return (roots, excludes);
         }
     }
-    vec![home.to_path_buf()]
+    (vec![home.to_path_buf()], Vec::new())
+}
+
+fn expand_root_path(line: &str, home: &Path) -> PathBuf {
+    if line == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = line.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    let path = PathBuf::from(line);
+    if path.is_absolute() {
+        path
+    } else {
+        home.join(path)
+    }
+}
+
+fn parse_search_scope(text: &str, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut roots = Vec::new();
+    let mut excludes = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-') {
+            excludes.push(expand_root_path(rest.trim(), home));
+        } else {
+            roots.push(expand_root_path(line, home));
+        }
+    }
+    (roots, excludes)
 }
 
 fn parse_search_roots(text: &str, home: &Path) -> Vec<PathBuf> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            if line == "~" {
-                return Some(home.to_path_buf());
-            }
-            if let Some(rest) = line.strip_prefix("~/") {
-                return Some(home.join(rest));
-            }
-            let path = PathBuf::from(line);
-            Some(if path.is_absolute() { path } else { home.join(path) })
-        })
-        .collect()
+    parse_search_scope(text, home).0
 }
 
-/// Immediate subdirectories of home (hidden ones excluded),
-/// sorted by path. These are the candidates the visual
-/// folder picker offers.
-fn folder_candidates(home: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(home) else {
+/// True when `path` is an excluded folder or inside one.
+fn is_excluded(path: &Path, excludes: &[PathBuf]) -> bool {
+    excludes.iter().any(|e| path.starts_with(e))
+}
+
+/// Non-hidden subdirectories of `dir`, sorted: one level of
+/// the tree the visual folder picker navigates.
+fn folder_children(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut v: Vec<PathBuf> = rd
@@ -159,110 +195,132 @@ fn folder_candidates(home: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Which candidates the effective search roots cover: the
-/// implicit home root covers all of them; an explicit root
-/// covers its candidate (and roots nested under a candidate
-/// mark that candidate, since the candidate is partly scanned).
-fn checked_candidates(
+/// Full inclusion: covered by a root and not excluded.
+fn folder_checked(folder: &Path, roots: &[PathBuf], excludes: &[PathBuf]) -> bool {
+    roots.iter().any(|r| folder.starts_with(r)) && !is_excluded(folder, excludes)
+}
+
+/// Partial inclusion: not fully covered, but a selected root
+/// lives strictly below this folder (tri-state checkbox).
+fn folder_partial(folder: &Path, roots: &[PathBuf], excludes: &[PathBuf]) -> bool {
+    !folder_checked(folder, roots, excludes)
+        && roots.iter().any(|r| r.starts_with(folder) && r != folder)
+        && !is_excluded(folder, excludes)
+}
+
+fn folder_picker_hits_at(
+    q: &str,
     home: &Path,
     cfg: &Path,
-    candidates: &[PathBuf],
-) -> HashSet<PathBuf> {
-    let roots = search_roots_at(home, cfg);
-    candidates
-        .iter()
-        .filter(|c| {
-            roots
-                .iter()
-                .any(|r| *c == r || c.starts_with(r) || r.starts_with(c))
-        })
-        .cloned()
-        .collect()
-}
-
-fn folder_picker_hits_at(q: &str, home: &Path, cfg: &Path) -> Vec<Hit> {
-    let candidates = folder_candidates(home);
-    let checked = checked_candidates(home, cfg, &candidates);
+    current: &Path,
+) -> Vec<Hit> {
+    let (roots, excludes) = search_scope_at(home, cfg);
     let ql = q.trim().to_lowercase();
-    candidates
-        .into_iter()
-        .filter_map(|path| {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.to_string_lossy().to_string());
-            let (include, ranges) = if ql.is_empty() {
-                (true, Vec::new())
-            } else if let Some((_, r)) = match_score(q.trim(), &name) {
-                (true, r)
-            } else if path.to_string_lossy().to_lowercase().contains(&ql) {
-                (true, Vec::new())
-            } else {
-                (false, Vec::new())
-            };
-            if !include {
-                return None;
-            }
-            let mut hit = Hit::new(
-                name,
-                path.to_string_lossy().to_string(),
-                "folderpick",
-                Act::ToggleFolder(path.clone()),
-            );
-            hit.checked = checked.contains(&path);
-            hit.title_matches = ranges;
-            Some(hit)
-        })
-        .collect()
+    let mut hits = Vec::new();
+    if ql.is_empty() {
+        if let Some(parent) = current.parent() {
+            hits.push(Hit::new(
+                "..".into(),
+                parent.to_string_lossy().to_string(),
+                "foldernav",
+                Act::NavigateFolder(parent.to_path_buf()),
+            ));
+        }
+    }
+    for path in folder_children(current) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        let (include, ranges) = if ql.is_empty() {
+            (true, Vec::new())
+        } else if let Some((_, r)) = match_score(q.trim(), &name) {
+            (true, r)
+        } else if path.to_string_lossy().to_lowercase().contains(&ql) {
+            (true, Vec::new())
+        } else {
+            (false, Vec::new())
+        };
+        if !include {
+            continue;
+        }
+        let mut hit = Hit::new(
+            name,
+            path.to_string_lossy().to_string(),
+            "folderpick",
+            Act::ToggleFolder(path.clone()),
+        );
+        hit.checked = folder_checked(&path, &roots, &excludes);
+        hit.partial = folder_partial(&path, &roots, &excludes);
+        hit.title_matches = ranges;
+        hits.push(hit);
+    }
+    hits
 }
 
-/// Visual folder picker rows: home subfolders with checkbox
-/// state from the current `folders.txt` configuration.
-pub fn folder_picker_hits(q: &str) -> Vec<Hit> {
+/// Visual folder picker rows for one directory level:
+/// `..` plus subfolders with tri-state checkbox state from
+/// the current `folders.txt` scope (roots and exclusions).
+pub fn folder_picker_hits(q: &str, current: &Path) -> Vec<Hit> {
     let home = home_dir();
     let cfg = search_roots_cfg_path(&home);
-    folder_picker_hits_at(q, &home, &cfg)
+    folder_picker_hits_at(q, &home, &cfg, current)
 }
 
-fn write_search_roots_at(cfg: &Path, roots: &[PathBuf]) {
+fn write_search_scope_at(cfg: &Path, roots: &[PathBuf], excludes: &[PathBuf]) {
     if let Some(dir) = cfg.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let mut text = roots
+    let mut lines: Vec<String> = roots
         .iter()
         .map(|p| p.to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect();
+    lines.extend(
+        excludes
+            .iter()
+            .map(|p| format!("-{}", p.to_string_lossy())),
+    );
+    let mut text = lines.join("\n");
     if !text.is_empty() {
         text.push('\n');
     }
     let _ = std::fs::write(cfg, text);
 }
 
-/// Toggle one candidate folder in the persisted selection:
-/// writes the new explicit root list to `folders.txt`
-/// immediately and returns it. Unchecking every folder
-/// writes an empty list (search then falls back to home,
-/// matching the pre-picker semantics).
-fn toggle_search_folder_at(home: &Path, cfg: &Path, folder: &Path) -> Vec<PathBuf> {
-    let candidates = folder_candidates(home);
-    let mut checked = checked_candidates(home, cfg, &candidates);
-    if checked.contains(folder) {
-        checked.remove(folder);
+/// Toggle one folder in the persisted scope, written to
+/// `folders.txt` immediately. Unchecking a folder that is
+/// an explicit root removes that root; unchecking one only
+/// covered by an ancestor root adds a `-path` exclusion so
+/// siblings stay selected. Checking removes ancestor
+/// exclusions and adds the folder as a root when no
+/// ancestor root already covers it.
+fn toggle_search_folder_at(
+    home: &Path,
+    cfg: &Path,
+    folder: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut roots, mut excludes) = search_scope_at(home, cfg);
+    if folder_checked(folder, &roots, &excludes) {
+        roots.retain(|r| r != folder);
+        if folder_checked(folder, &roots, &excludes) {
+            excludes.push(folder.to_path_buf());
+        }
     } else {
-        checked.insert(folder.to_path_buf());
+        excludes.retain(|e| !folder.starts_with(e));
+        if !roots.iter().any(|r| folder.starts_with(r)) {
+            roots.push(folder.to_path_buf());
+        }
     }
-    let roots: Vec<PathBuf> = candidates
-        .iter()
-        .filter(|c| checked.contains(*c))
-        .cloned()
-        .collect();
-    write_search_roots_at(cfg, &roots);
-    roots
+    roots.sort();
+    roots.dedup();
+    excludes.sort();
+    excludes.dedup();
+    write_search_scope_at(cfg, &roots, &excludes);
+    (roots, excludes)
 }
 
-/// Toggle a folder in the user's persisted search folders.
-pub fn toggle_search_folder(folder: &Path) -> Vec<PathBuf> {
+/// Toggle a folder in the user's persisted search scope.
+pub fn toggle_search_folder(folder: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let home = home_dir();
     let cfg = search_roots_cfg_path(&home);
     toggle_search_folder_at(&home, &cfg, folder)
@@ -271,7 +329,7 @@ pub fn toggle_search_folder(folder: &Path) -> Vec<PathBuf> {
 /// Score points lost per directory level below the search root.
 const DEPTH_PENALTY: i32 = 40;
 
-fn walk_home(dir: &Path, depth: u32, out: &mut Vec<FileEntry>) {
+fn walk_home(dir: &Path, depth: u32, out: &mut Vec<FileEntry>, excludes: &[PathBuf]) {
     if out.len() > 60_000 || depth > 5 {
         return;
     }
@@ -290,8 +348,11 @@ fn walk_home(dir: &Path, depth: u32, out: &mut Vec<FileEntry>) {
             if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
                 continue;
             }
+            if is_excluded(&path, excludes) {
+                continue;
+            }
             out.push(FileEntry { name, path: path.clone(), is_dir: true, depth });
-            walk_home(&path, depth + 1, out);
+            walk_home(&path, depth + 1, out, excludes);
         } else if ft.is_file() {
             if name.starts_with('.') {
                 continue;
@@ -978,6 +1039,8 @@ pub enum Act {
     Sys(&'static str),
     /// Pick/unpick a search folder (visual folder picker).
     ToggleFolder(PathBuf),
+    /// Descend/ascend in the folder picker tree.
+    NavigateFolder(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -997,6 +1060,9 @@ pub struct Hit {
     pub is_dir: bool,
     /// Picker checkbox state for folderpick hits.
     pub checked: bool,
+    /// Tri-state picker: a selected root lives strictly
+    /// below this folder, so it is only partly included.
+    pub partial: bool,
     /// Byte ranges in `title` matched by the query, for highlight
     /// rendering. Empty when the query matched only a fallback field
     /// (Exec basename or system-action keywords) or not at all.
@@ -1005,7 +1071,7 @@ pub struct Hit {
 
 impl Hit {
     fn new(title: String, sub: String, kind: &'static str, act: Act) -> Self {
-        Self { title, sub, kind, act, icon: None, thumb: None, is_dir: false, checked: false, title_matches: Vec::new() }
+        Self { title, sub, kind, act, icon: None, thumb: None, is_dir: false, checked: false, partial: false, title_matches: Vec::new() }
     }
 }
 
@@ -1899,7 +1965,7 @@ pub fn execute(act: &Act, index: &Index) {
         Act::Sys(id) => run_sys(id),
         // Handled in the view (persist + rescan + stay open);
         // reaching execute means it was never activated there.
-        Act::ToggleFolder(_) => {}
+        Act::ToggleFolder(_) | Act::NavigateFolder(_) => {}
     }
 }
 
@@ -2293,7 +2359,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_picker_toggle_persists_and_recomputes() {
+    fn folder_picker_tree_scope_and_exclusions() {
         let base = std::env::temp_dir().join(format!(
             "keybeam-folder-picker-test-{}",
             std::process::id()
@@ -2301,35 +2367,78 @@ mod tests {
         let home = base.join("home");
         let cfg = base.join("cfg").join("folders.txt");
         let _ = std::fs::remove_dir_all(&base);
-        for d in ["Documents", "Downloads", ".hidden"] {
+        for d in ["Documents", "Downloads/MacTahoe-nord", ".hidden"] {
             std::fs::create_dir_all(home.join(d)).expect("mkdir");
         }
         std::fs::write(home.join("plain.txt"), b"x").expect("file");
+        std::fs::write(home.join("Downloads/MacTahoe-nord/theme.txt"), b"x")
+            .expect("theme file");
+        std::fs::write(home.join("Downloads/keep.txt"), b"x").expect("keep file");
 
-        // No config yet: implicit home root, all candidates on.
-        let hits = folder_picker_hits_at("", &home, &cfg);
-        assert_eq!(hits.len(), 2, "hidden dir and plain file excluded");
-        assert!(hits.iter().all(|h| h.checked));
+        // No config: implicit home root. Home level shows the
+        // parent row plus both top folders, all checked;
+        // hidden dir and plain file excluded.
+        let hits = folder_picker_hits_at("", &home, &cfg, &home);
+        assert_eq!(hits[0].title, "..");
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().filter(|h| h.kind == "folderpick").all(|h| h.checked));
 
-        // Uncheck Downloads: explicit list persists without it.
-        let roots = toggle_search_folder_at(&home, &cfg, &home.join("Downloads"));
-        assert_eq!(roots, vec![home.join("Documents")]);
+        // Uncheck Downloads under the implicit home root:
+        // becomes an exclusion, home stays the root.
+        let (roots, excludes) =
+            toggle_search_folder_at(&home, &cfg, &home.join("Downloads"));
+        assert_eq!(roots, vec![home.to_path_buf()]);
+        assert_eq!(excludes, vec![home.join("Downloads")]);
         let text = std::fs::read_to_string(&cfg).expect("cfg written");
-        assert!(text.contains("Documents"));
-        assert!(!text.contains("Downloads"));
-        let hits = folder_picker_hits_at("", &home, &cfg);
-        let dl = hits.iter().find(|h| h.title == "Downloads").expect("dl");
-        assert!(!dl.checked);
+        assert!(text.contains(&format!("-{}", home.join("Downloads").display())));
+        let hits = folder_picker_hits_at("", &home, &cfg, &home);
+        assert!(!hits.iter().find(|h| h.title == "Downloads").expect("dl").checked);
         assert!(hits.iter().find(|h| h.title == "Documents").expect("doc").checked);
 
-        // Query filters by name.
-        let hits = folder_picker_hits_at("docu", &home, &cfg);
+        // Walk prunes the excluded subtree only.
+        let (_, excludes2) = search_scope_at(&home, &cfg);
+        let mut files = Vec::new();
+        walk_home(&home, 0, &mut files, &excludes2);
+        let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+        assert!(!names.contains(&"theme.txt".to_string()));
+        assert!(!names.iter().any(|n| n == "MacTahoe-nord"));
+
+        // Re-check Downloads removes the exclusion.
+        let (_, excludes) = toggle_search_folder_at(&home, &cfg, &home.join("Downloads"));
+        assert!(excludes.is_empty());
+
+        // Inside Downloads: MacTahoe-nord checked via home root;
+        // unchecking it excludes just that subtree.
+        let dl = home.join("Downloads");
+        let hits = folder_picker_hits_at("", &home, &cfg, &dl);
+        let mt = hits.iter().find(|h| h.title == "MacTahoe-nord").expect("mt");
+        assert!(mt.checked);
+        let (roots, excludes) =
+            toggle_search_folder_at(&home, &cfg, &dl.join("MacTahoe-nord"));
+        assert_eq!(roots, vec![home.to_path_buf()]);
+        assert_eq!(excludes, vec![dl.join("MacTahoe-nord")]);
+        let hits = folder_picker_hits_at("", &home, &cfg, &dl);
+        assert!(!hits.iter().find(|h| h.title == "MacTahoe-nord").expect("mt3").checked);
+        // Downloads itself stays checked (only the subtree is out).
+        let hits = folder_picker_hits_at("", &home, &cfg, &home);
+        assert!(hits.iter().find(|h| h.title == "Downloads").expect("dl2").checked);
+
+        // Query filters by name and drops the parent row.
+        let hits = folder_picker_hits_at("docu", &home, &cfg, &home);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Documents");
 
-        // Re-check Downloads restores the full list.
-        let roots = toggle_search_folder_at(&home, &cfg, &home.join("Downloads"));
-        assert_eq!(roots.len(), 2);
+        // Partial state: explicit deep root marks ancestors.
+        write_search_scope_at(&cfg, &[dl.join("MacTahoe-nord")], &[]);
+        let hits = folder_picker_hits_at("", &home, &cfg, &home);
+        let dl_hit = hits.iter().find(|h| h.title == "Downloads").expect("dl3");
+        assert!(!dl_hit.checked && dl_hit.partial);
+        assert!(!hits.iter().find(|h| h.title == "Documents").expect("doc2").checked);
+
+        // Scope parsing: exclusions round-trip with ~/ expansion.
+        let (r, e) = parse_search_scope("~/Documents\n-~/Downloads\n# note\n", &home);
+        assert_eq!(r, vec![home.join("Documents")]);
+        assert_eq!(e, vec![home.join("Downloads")]);
 
         let _ = std::fs::remove_dir_all(&base);
     }

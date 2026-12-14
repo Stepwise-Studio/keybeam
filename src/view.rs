@@ -287,7 +287,7 @@ fn kind_icon(hit: &Hit) -> &'static str {
         Act::CopyText(_) => "icons/huge/calculator.svg",
         Act::OpenUrl(_) => "icons/huge/globe.svg",
         Act::CopyClip(_) => "icons/huge/clipboard.svg",
-        Act::ToggleFolder(_) => "icons/huge/folder-01.svg",
+        Act::ToggleFolder(_) | Act::NavigateFolder(_) => "icons/huge/folder-01.svg",
     }
 }
 
@@ -299,7 +299,7 @@ fn kind_tint(kind: &str) -> Hsla {
         "web" => hsla(0.55, 0.70, 0.70, 1.0),
         "emoji" => hsla(0.09, 0.75, 0.62, 1.0),
         "clip" => hsla(0.75, 0.35, 0.65, 1.0),
-        "folderpick" => hsla(0.11, 0.75, 0.66, 1.0),
+        "folderpick" | "foldernav" => hsla(0.11, 0.75, 0.66, 1.0),
         _ => hsla(0.0, 0.0, 0.95, 1.0),
     }
 }
@@ -314,7 +314,7 @@ fn section_label(kind: &str) -> &'static str {
         "sys" => "Actions",
         "emoji" => "Emoji",
         "clip" => "Clipboard",
-        "folderpick" => "Search folders",
+        "folderpick" | "foldernav" => "Search folders",
         _ => "Web Search",
     }
 }
@@ -328,7 +328,7 @@ fn section_icon(kind: &str) -> &'static str {
         "sys" => "icons/huge/zap.svg",
         "emoji" => "icons/huge/smile.svg",
         "clip" => "icons/huge/clipboard.svg",
-        "folderpick" => "icons/huge/folder-01.svg",
+        "folderpick" | "foldernav" => "icons/huge/folder-01.svg",
         _ => "icons/huge/globe.svg",
     }
 }
@@ -620,6 +620,19 @@ fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
                         .flex_shrink_0()
                         .text_color(hsla(0.0, 0.0, 0.22, 1.0)),
                 );
+        } else if hit.partial {
+            // Tri-state: a selected root lives below here.
+            checkbox = checkbox
+                .bg(Hsla { a: 0.45, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                .border_1()
+                .border_color(Hsla { a: 0.45, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                .child(
+                    div()
+                        .w(px(10.0))
+                        .h(px(2.0))
+                        .rounded_full()
+                        .bg(hsla(0.0, 0.0, 0.12, 1.0)),
+                );
         } else {
             checkbox = checkbox
                 .border_1()
@@ -831,6 +844,8 @@ pub struct LauncherView {
     selected: usize,
     hovered: Option<usize>,
     mode: Mode,
+    /// Directory level the folder picker is browsing.
+    folder_dir: PathBuf,
     /// True once the compositor has activated this window at
     /// least once; guards against closing on a transient
     /// inactive report during spawn.
@@ -919,6 +934,7 @@ impl LauncherView {
             selected: 0,
             hovered: None,
             mode: Mode::Normal,
+            folder_dir: crate::providers::home_dir(),
             index,
             shared_index,
             slot,
@@ -1092,13 +1108,24 @@ impl LauncherView {
             .unwrap_or(false)
     }
 
+    /// Switch the folder picker to another directory level:
+/// clears the filter so the full listing shows.
+    fn open_folder_dir(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.folder_dir = path;
+        self.mode = Mode::Folders;
+        self.input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.rebuild(window, cx);
+        cx.notify();
+    }
+
     fn rebuild(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let q = self.input.read(cx).value().to_string();
         self.hits = match self.mode {
             Mode::Normal => build_hits(&q, &self.index),
             Mode::Emoji => crate::providers::emoji_search(&q, 96),
             Mode::Clipboard => crate::providers::clip_search(&q),
-            Mode::Folders => crate::providers::folder_picker_hits(&q),
+            Mode::Folders => crate::providers::folder_picker_hits(&q, &self.folder_dir),
         };
         self.selected = 0;
         self.hovered = None;
@@ -1328,8 +1355,28 @@ impl LauncherView {
     /// the full emoji grid) they step sideways across glyphs,
     /// clamped to the emoji run. Everywhere else they keep
     /// their normal text-caret meaning in the search field.
-    fn move_selection_horizontal(&mut self, delta: i32, cx: &mut Context<Self>) {
+    fn move_selection_horizontal(
+        &mut self,
+        delta: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.hits.is_empty() {
+            return;
+        }
+        // Folder picker tree: Right descends into the selected
+        // folder, Left climbs to its parent.
+        if self.mode == Mode::Folders {
+            let i = self.selected.min(self.hits.len() - 1);
+            if delta > 0 {
+                if let Act::ToggleFolder(p) = &self.hits[i].act {
+                    let p = p.clone();
+                    self.open_folder_dir(p, window, cx);
+                }
+            } else if let Some(parent) = self.folder_dir.parent() {
+                let parent = parent.to_path_buf();
+                self.open_folder_dir(parent, window, cx);
+            }
             return;
         }
         let i = self.selected.min(self.hits.len() - 1);
@@ -1475,6 +1522,7 @@ impl LauncherView {
         // "Search folders…" opens the visual picker in place
         // instead of closing the panel.
         if let Act::Sys("folders") = &act {
+            self.folder_dir = crate::providers::home_dir();
             self.mode = Mode::Folders;
             self.input
                 .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1503,6 +1551,11 @@ impl LauncherView {
                 self.selected = sel.min(self.hits.len() - 1);
             }
             cx.notify();
+            return;
+        }
+        if let Act::NavigateFolder(path) = &act {
+            let path = path.clone();
+            self.open_folder_dir(path, window, cx);
             return;
         }
         let index = self.index.clone();
@@ -1672,6 +1725,7 @@ impl Render for LauncherView {
                                     .on_mouse_down(
                                         gpui_kit::MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
+                                            this.folder_dir = crate::providers::home_dir();
                                             this.mode = Mode::Folders;
                                             this.input.update(cx, |state, cx| {
                                                 state.set_value("", window, cx)
@@ -1793,7 +1847,38 @@ impl Render for LauncherView {
                     }
                 }))
                 .child(tile(&hit, &self.icon_cache))
-                .child(text_col);
+                .child(text_col)
+                .when(hit.kind == "folderpick", |r| {
+                    // Chevron descends into this folder without
+                    // toggling it; the row body still toggles.
+                    let nav_path = match &hit_click.act {
+                        Act::ToggleFolder(p) => p.clone(),
+                        _ => return r,
+                    };
+                    r.child(div().flex_1()).child(
+                        div()
+                            .id(SharedString::from(format!("chev:{i}")))
+                            .size(px(28.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_folder_dir(nav_path.clone(), window, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .text_color(muted())
+                                    .child("\u{203a}"),
+                            ),
+                    )
+                });
             let mut row = row;
             if hit.kind == "file" {
                 // Drag out to any app (browser upload fields,
@@ -2002,11 +2087,11 @@ impl Render for LauncherView {
             .on_action(cx.listener(|this, _: &SelectDown, _, cx| {
                 this.move_selection(1, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| {
-                this.move_selection_horizontal(-1, cx);
+            .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+                this.move_selection_horizontal(-1, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectRight, _, cx| {
-                this.move_selection_horizontal(1, cx);
+            .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
+                this.move_selection_horizontal(1, window, cx);
             }))
             .child(panel)
     }
