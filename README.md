@@ -90,7 +90,12 @@ allowed, `~/` expands to your home folder):
 Pressing Enter on an emoji, a calculator result, or a clipboard text
 entry copies it and then tries to paste it straight into the field you
 came from, using `wtype` or `ydotool` if either is available. The copy
-always happens first, so Ctrl+V works everywhere as the fallback.
+always happens first, so Ctrl+V works everywhere as the fallback. On
+a stock GNOME desktop none of the typing tools can work (Mutter
+advertises no virtual-keyboard protocol, and apps like Ulauncher hit
+the same wall), so when every paste attempt fails Keybeam shows a
+one-time notification saying the text was copied and Ctrl+V will
+paste it — the copy itself always lands.
 
 Plain GNOME/Mutter currently advertises no virtual-keyboard protocol,
 so direct paste cannot work there out of the box. On GNOME, the route
