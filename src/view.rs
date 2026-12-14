@@ -907,13 +907,53 @@ impl LauncherView {
     }
 
     /// First rendered hit index for the current selection.
-    fn window_start(&self) -> usize {
+    fn window_start(&self, capacity: usize) -> usize {
         let max = if self.emoji_grid_mode() {
             EMOJI_VISIBLE
         } else {
-            MAX_ROWS
+            capacity.max(1)
         };
         window_start_for(self.selected, self.hits.len(), max)
+    }
+
+    /// Lowest panel bottom allowed: display height minus a
+    /// margin, relative to this panel's actual top edge.
+    fn panel_cap_px(&self, window: &Window, cx: &Context<Self>) -> gpui_kit::Pixels {
+        let disp_h = cx
+            .primary_display()
+            .map(|d| d.bounds().size.height)
+            .unwrap_or_else(|| px(1080.0));
+        let top = match window.window_bounds() {
+            gpui_kit::WindowBounds::Windowed(b) => b.origin.y,
+            _ => px(0.0),
+        } + px(WINDOW_INSET);
+        let cap = disp_h - px(24.0) - top;
+        let floor = px(HEADER_H + PILL_ROW_H);
+        if cap > floor { cap } else { floor }
+    }
+
+    /// Rows that fit under the panel cap with this hit list's
+    /// worst section count, so a tall result set can never run
+    /// past the bottom of the screen. Always at least 1.
+    fn row_capacity(&self, window: &Window, cx: &Context<Self>) -> usize {
+        if self.emoji_grid_mode() {
+            return MAX_ROWS;
+        }
+        let cap = self.panel_cap_px(window, cx);
+        let labels: Vec<&'static str> =
+            self.hits.iter().map(|h| section_label(&h.kind)).collect();
+        let mut r = MAX_ROWS;
+        while r > 1 {
+            let mut s = max_sections_in_window(&labels, r);
+            if self.clip_list_mode() {
+                s = 0;
+            }
+            if px(panel_height(false, r, s)) <= cap {
+                break;
+            }
+            r -= 1;
+        }
+        r
     }
 
     /// (panel height, results-area height) for the current
@@ -921,7 +961,7 @@ impl LauncherView {
     /// suggestions as one glyph row) so no blank space is left
     /// below the last row. Height is stable while navigating
     /// inside a window; it only changes when the window slides.
-    fn layout_metrics(&self, cx: &Context<Self>) -> (f32, f32) {
+    fn layout_metrics(&self, window: &Window, cx: &Context<Self>) -> (f32, f32) {
         let q = self.input.read(cx).value().to_string();
         if q.trim().is_empty() && self.mode == Mode::Normal {
             return (HEADER_H + PILL_ROW_H, 0.0);
@@ -937,8 +977,9 @@ impl LauncherView {
                 + (grid_rows - 1) as f32 * ROW_GAP;
             return (HEADER_H + rows_h + PILL_ROW_H, rows_h);
         }
-        let start = self.window_start();
-        let end = (start + MAX_ROWS).min(self.hits.len());
+        let cap_rows = self.row_capacity(window, cx);
+        let start = self.window_start(cap_rows);
+        let end = (start + cap_rows).min(self.hits.len());
         let mut rows = 0usize;
         let mut labels: Vec<&'static str> = Vec::new();
         for h in &self.hits[start..end] {
@@ -969,7 +1010,7 @@ impl LauncherView {
     /// `Window::resize` keeps the origin, so the window grows
     /// downward from its anchored top edge like Keybeam.
     fn apply_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (panel_h, _) = self.layout_metrics(cx);
+        let (panel_h, _) = self.layout_metrics(window, cx);
         let h = panel_h + 2.0 * WINDOW_INSET;
         // Only resize on an actual change: redundant resizes on
         // every index refresh risk losing the window on Wayland.
@@ -998,17 +1039,12 @@ impl LauncherView {
         }
     }
 
-    fn visible(&self) -> usize {
-        self.hits.len().min(MAX_ROWS)
-    }
-
     fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
         if self.hits.is_empty() {
             return;
         }
-        // Clamp at the ends and never resize here: the panel
-        // height is a per-query constant (see layout_metrics),
-        // so arrow-key navigation cannot resize the Wayland
+        // Clamp at the ends and never resize here: navigation
+        // inside the rendered window cannot resize the Wayland
         // window mid-interaction.
         self.hovered = None;
         let delta = if self.emoji_grid_mode() {
@@ -1123,12 +1159,15 @@ impl LauncherView {
 }
 
 impl Render for LauncherView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let total = self.hits.len();
         let selected = if total == 0 { 0 } else { self.selected.min(total - 1) };
-        // Render a window of MAX_ROWS around the selection so all
-        // hits stay reachable by keyboard (providers returns up to 19).
-        let start = self.window_start();
+        // Render a window of row_capacity hits around the
+        // selection so all hits stay reachable by keyboard
+        // (providers returns up to 19) without the panel ever
+        // growing past the bottom of the screen.
+        let cap_rows = self.row_capacity(window, cx);
+        let start = self.window_start(cap_rows);
 
         let query = self.input.read(cx).value().to_string();
         let indexing = self.index.apps.is_empty() && self.index.files.is_empty();
@@ -1216,7 +1255,7 @@ impl Render for LauncherView {
         let visible_hits: Vec<&Hit> = if self.emoji_grid_mode() {
             Vec::new()
         } else {
-            self.hits.iter().skip(start).take(MAX_ROWS).collect()
+            self.hits.iter().skip(start).take(cap_rows).collect()
         };
         let mut emoji_row_done = false;
         for (vi, hit) in visible_hits.iter().enumerate() {
@@ -1450,7 +1489,7 @@ impl Render for LauncherView {
                     ),
             );
 
-        let (panel_h, rows_h) = self.layout_metrics(cx);
+        let (panel_h, rows_h) = self.layout_metrics(window, cx);
         let mut panel = v_flex()
             .w(px(WINDOW_W))
             .h(px(panel_h))

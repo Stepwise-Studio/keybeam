@@ -247,7 +247,7 @@ async fn toggle_window(
         let win_w = view::WINDOW_W + 2.0 * view::WINDOW_INSET;
         let anchored = Bounds::centered(None, size(px(win_w), px(600.0)), cx);
         let bounds = Bounds {
-            origin: point(anchored.origin.x, anchored.origin.y + px(120.0)),
+            origin: point(anchored.origin.x, anchored.origin.y + px(80.0)),
             size: size(px(win_w), px(view::desired_height(true, 0, 0) + view::SPAWN_EXTRA_H)),
         };
         options.window_bounds = Some(WindowBounds::Windowed(bounds));
