@@ -59,12 +59,12 @@ pub(crate) fn fixed_mode_panel_height() -> f32 {
     HEADER_H + rows_h + PILL_ROW_H
 }
 
-/// Panel top edge target: 30% down the display, but never so
+/// Panel top edge target: 35% down the display, but never so
 /// low that the fixed pill-mode pages would cross the 24px
 /// bottom margin the height cap keeps.
 pub(crate) fn spawn_top_px(disp_h: f32) -> f32 {
     let latest = disp_h - 24.0 - fixed_mode_panel_height();
-    (disp_h * 0.30).min(latest).max(WINDOW_INSET)
+    (disp_h * 0.35).min(latest).max(WINDOW_INSET)
 }
 
 /// Spawn window height whose compositor-centred top edge
@@ -1952,12 +1952,12 @@ mod tests {
     };
 
     #[test]
-    fn spawn_places_panel_at_thirty_percent() {
-        // 1080p: top at 30%, and the spawn height really
+    fn spawn_places_panel_at_thirty_five_percent() {
+        // 1080p: top at 35%, and the spawn height really
         // centres to that top (the derivation panel_cap_px uses).
-        assert!((spawn_top_px(1080.0) - 324.0).abs() < 0.01);
+        assert!((spawn_top_px(1080.0) - 378.0).abs() < 0.01);
         let centred_top = (1080.0 - spawn_window_height(1080.0)) * 0.5 + WINDOW_INSET;
-        assert!((centred_top - 324.0).abs() < 0.01);
+        assert!((centred_top - 378.0).abs() < 0.01);
         // Fixed pill-mode pages still clear the bottom margin.
         assert!(centred_top + fixed_mode_panel_height() <= 1080.0 - 24.0);
         // Small displays: the fixed-mode constraint wins.

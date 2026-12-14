@@ -239,7 +239,7 @@ async fn toggle_window(
         options.show = true;
         options.app_id = Some("keybeam".into());
         // Open at the spawn height that centres the panel top
-        // at 30% of the display height. Requested origins are
+        // at 35% of the display height. Requested origins are
         // ignored on Wayland, so the top is derived from the
         // centred spawn height (see panel_cap_px): the height
         // cap still guarantees the tallest result set cannot
