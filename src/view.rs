@@ -432,7 +432,7 @@ fn pill(
         .child(
             div()
                 .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_color(pill_fg)
                 .child(label),
         )
@@ -1564,7 +1564,7 @@ impl Render for LauncherView {
                     .child(
                         svg()
                             .path("icons/huge/search-01.svg".to_string())
-                            .size(px(20.0))
+                            .size(px(22.0))
                             .text_color(muted()),
                     ),
             )
