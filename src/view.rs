@@ -332,29 +332,47 @@ fn capture_clipboard_item(item: &ClipboardItem) {
 /// clipboard write has already happened, so where this is not
 /// possible (GNOME, or wtype missing) the copy is the fallback
 /// and the user pastes with Ctrl+V as before.
+/// Direct-paste attempts, in order: wtype (wlr virtual
+/// keyboard, e.g. wlroots), ydotool (uinput daemon; the only
+/// route on GNOME, when its daemon runs), xdotool (XTest for
+/// XWayland targets). A missing binary or a compositor without
+/// the protocol simply fails that attempt; the clipboard copy
+/// already landed and remains the fallback. Pure function so
+/// the chain order is unit-tested.
+fn paste_attempts(text: &str) -> Vec<(String, Vec<String>)> {
+    vec![
+        ("wtype".into(), vec!["--".into(), text.into()]),
+        (
+            "ydotool".into(),
+            vec!["type".into(), "--".into(), text.into()],
+        ),
+        (
+            "xdotool".into(),
+            vec![
+                "type".into(),
+                "--clearmodifiers".into(),
+                "--".into(),
+                text.into(),
+            ],
+        ),
+    ]
+}
+
 fn try_direct_paste(text: String) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
-        let null = std::process::Stdio::null();
-        // wtype (virtual-keyboard protocol, e.g. wlroots), then
-        // ydotool (uinput daemon, works on GNOME when running).
-        // Both absent/unsupported is fine: the clipboard copy
-        // already landed and remains the fallback.
-        let typed = std::process::Command::new("wtype")
-            .args(["--", &text])
-            .stdin(std::process::Stdio::null())
-            .stdout(null)
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !typed {
-            let _ = std::process::Command::new("ydotool")
-                .args(["type", "--", &text])
+        for (prog, args) in paste_attempts(&text) {
+            let ok = std::process::Command::new(&prog)
+                .args(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                break;
+            }
         }
     });
 }
@@ -1881,6 +1899,14 @@ mod tests {
     fn selection_out_of_range_clamps_into_list() {
         assert_eq!(clamp_selection(99, 1, 5), 4);
         assert_eq!(clamp_selection(99, -1, 5), 3);
+    }
+
+    #[test]
+    fn paste_attempts_chain_wtype_ydotool_xdotool() {
+        let attempts = super::paste_attempts("🦀");
+        let progs: Vec<&str> = attempts.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(progs, ["wtype", "ydotool", "xdotool"]);
+        assert!(attempts.iter().all(|(_, a)| a.last().unwrap() == "🦀"));
     }
 
     #[test]

@@ -80,9 +80,19 @@ came from, using `wtype` or `ydotool` if either is available. The copy
 always happens first, so Ctrl+V works everywhere as the fallback.
 
 Plain GNOME/Mutter currently advertises no virtual-keyboard protocol,
-so direct paste cannot work there out of the box; there, install and
-run the `ydotool` daemon (it needs uinput access), or use a wlroots
-compositor with `wtype` installed.
+so direct paste cannot work there out of the box. On GNOME, the route
+that works is the `ydotool` daemon, which types through the kernel's
+uinput device:
+
+```sh
+sudo apt install ydotool
+sudo usermod -aG input $USER   # then log out and back in
+systemctl --user enable --now ydotool
+```
+
+Keybeam tries `wtype`, then `ydotool`, then `xdotool` (for XWayland
+apps) whenever you press Enter or click an emoji or clipboard text
+entry; whichever route your system supports takes over from there.
 
 ## Privacy
 
