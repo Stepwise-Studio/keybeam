@@ -1236,13 +1236,13 @@ impl Render for LauncherView {
                                 .child(
                                     svg()
                                         .path(section_icon(&hit.kind).to_string())
-                                        .size(px(16.0))
+                                        .size(px(15.0))
                                         .flex_shrink_0()
                                         .text_color(Hsla { a: 0.45, ..hsla(0.0, 0.0, 1.0, 1.0) }),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(13.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(faint())
                                         .child(label.to_string()),
