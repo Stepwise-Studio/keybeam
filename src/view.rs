@@ -237,7 +237,7 @@ fn kind_icon(hit: &Hit) -> &'static str {
         }
         Act::CopyText(_) => "icons/huge/calculator-01.svg",
         Act::OpenUrl(_) => "icons/huge/globe.svg",
-        Act::CopyClip(_) => "icons/huge/task-01.svg",
+        Act::CopyClip(_) => "icons/huge/clipboard.svg",
     }
 }
 
@@ -275,7 +275,7 @@ fn section_icon(kind: &str) -> &'static str {
         "calc" => "icons/huge/calculator-01.svg",
         "sys" => "icons/huge/zap.svg",
         "emoji" => "icons/huge/smile.svg",
-        "clip" => "icons/huge/task-01.svg",
+        "clip" => "icons/huge/clipboard.svg",
         _ => "icons/huge/globe.svg",
     }
 }
@@ -341,22 +341,26 @@ fn pill(
     target: Mode,
     active: bool,
 ) -> AnyElement {
+    // Active pill: zinc-100 fill, zinc-700 content. Inactive:
+    // faint white wash, zinc-400 content, no border.
+    let (pill_bg, pill_fg) = if active {
+        (
+            hsla(240.0 / 360.0, 0.04, 0.96, 1.0),
+            hsla(240.0 / 360.0, 0.04, 0.26, 1.0),
+        )
+    } else {
+        (Hsla { a: 0.09, ..hsla(0.0, 0.0, 1.0, 1.0) }, muted())
+    };
     div()
         .id(SharedString::from(label))
         .h(px(26.0))
-        .px(px(13.0))
+        .px(px(10.0))
         .rounded_full()
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .cursor_pointer()
-        .bg(if active {
-            Hsla { a: 0.16, ..hsla(0.0, 0.0, 1.0, 1.0) }
-        } else {
-            Hsla { a: 0.06, ..hsla(0.0, 0.0, 1.0, 1.0) }
-        })
-        .border_1()
-        .border_color(Hsla { a: 0.08, ..hsla(0.0, 0.0, 1.0, 1.0) })
+        .bg(pill_bg)
         .on_mouse_down(
             gpui_kit::MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
@@ -378,13 +382,13 @@ fn pill(
                 .path(icon.to_string())
                 .size(px(15.0))
                 .flex_shrink_0()
-                .text_color(if active { accent() } else { muted() }),
+                .text_color(pill_fg),
         )
         .child(
             div()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if active { accent() } else { muted() })
+                .text_color(pill_fg)
                 .child(label),
         )
         .into_any_element()
@@ -1479,7 +1483,7 @@ impl Render for LauncherView {
                         .child(pill(
                             cx,
                             "Clipboard",
-                            "icons/huge/task-01.svg",
+                            "icons/huge/clipboard.svg",
                             Mode::Clipboard,
                             self.mode == Mode::Clipboard,
                         ))
