@@ -40,15 +40,14 @@ const LIST_PAD_V: f32 = 12.0;
 /// window size = panel size + 2 * WINDOW_INSET in each axis.
 pub(crate) const WINDOW_INSET: f32 = 20.0;
 
-/// Extra height the window starts with, below the panel.
-/// Wayland clients cannot pick their screen position, so the
-/// compositor centres the window at map time. Starting tall
-/// makes it centre the tall area, placing the panel above the
-/// middle. On the next frame the view shrinks the window back
-/// to fit the panel exactly; the compositor keeps the top-left
-/// corner during a resize, so the panel stays up and no empty
-/// area remains.
-pub(crate) const SPAWN_EXTRA_H: f32 = 220.0;
+/// Window height at maximum panel height (8 rows, 6 section
+/// headers, plus insets). The daemon spawns the window at this
+/// size so the compositor-centred top edge is known exactly;
+/// the poll loop shrinks it to compact on the first tick, and
+/// `panel_cap_px` derives the real top edge from it.
+pub(crate) fn max_window_height() -> f32 {
+    panel_height(false, MAX_ROWS, 6) + 2.0 * WINDOW_INSET
+}
 
 /// Height of the scrollable results area: rows plus section
 /// headers, with one gap between every element.
@@ -806,13 +805,16 @@ impl LauncherView {
         view._poll = Some(cx.spawn(async move |this, cx| {
             let mut first = true;
             loop {
-                // First tick soon after mapping: shrink the tall
-                // spawn window within a frame or two so its empty
-                // shadowed area does not flash below the panel.
+                // First tick waits a beat so the compositor maps
+                // and centres the tall spawn window first; shrinking
+                // earlier races the map and can land the compact
+                // window centred low (the panel then grows toward
+                // the bottom edge). The shrink keeps the top-left
+                // corner, so the panel itself never visibly jumps.
                 // Later ticks keep the 250ms index-refresh cadence
-                // and re-check the size, in case the first resize
-                // raced the compositor's initial configure.
-                let wait_ms = if first { 1 } else { 250 };
+                // and re-check the size, in case a resize raced the
+                // compositor's initial configure.
+                let wait_ms = if first { 40 } else { 250 };
                 first = false;
                 cx.background_executor()
                     .timer(Duration::from_millis(wait_ms))
@@ -993,14 +995,16 @@ impl LauncherView {
     /// Lowest panel bottom allowed: display height minus a
     /// margin, relative to this panel's actual top edge.
     fn panel_cap_px(&self, window: &Window, cx: &Context<Self>) -> gpui_kit::Pixels {
+        let _ = window;
         let disp_h = cx
             .primary_display()
             .map(|d| d.bounds().size.height)
             .unwrap_or_else(|| px(1080.0));
-        let top = match window.window_bounds() {
-            gpui_kit::WindowBounds::Windowed(b) => b.origin.y,
-            _ => px(0.0),
-        } + px(WINDOW_INSET);
+        // Actual panel top: the compositor centred the tall
+        // spawn window (see max_window_height), and requested
+        // origins are not honoured on Wayland. Half the slack
+        // above the spawn window is the window top edge.
+        let top = (disp_h - px(max_window_height())) * 0.5 + px(WINDOW_INSET);
         let cap = disp_h - px(24.0) - top;
         let floor = px(HEADER_H + PILL_ROW_H);
         if cap > floor { cap } else { floor }
