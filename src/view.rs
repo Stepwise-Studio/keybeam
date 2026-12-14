@@ -698,6 +698,15 @@ pub struct LauncherView {
     slot: Arc<Mutex<Option<AnyWindowHandle>>>,
     icon_cache: HashMap<PathBuf, Option<Arc<Image>>>,
     last_height: f32,
+    /// Panel height currently on screen while a height
+    /// animation runs; None means layout height is exact.
+    display_panel_h: Option<f32>,
+    /// Bumped whenever a new height animation starts (or the
+    /// poll loop forces the compact size) to cancel stale steps.
+    height_anim_gen: u64,
+    /// The running height-animation task. Held here because a
+    /// dropped GPUI task is cancelled immediately.
+    height_anim_task: Option<Task<()>>,
     _poll: Option<Task<()>>,
     spawn_shrunk: bool,
 }
@@ -763,6 +772,9 @@ impl LauncherView {
             slot,
             icon_cache: HashMap::new(),
             last_height: HEADER_H + 2.0 * WINDOW_INSET,
+            display_panel_h: None,
+            height_anim_gen: 0,
+            height_anim_task: None,
             _poll: None,
             spawn_shrunk: false,
         };
@@ -800,6 +812,8 @@ impl LauncherView {
                             let tall = (window.viewport_size().height - px(want_h)).abs()
                                 > px(1.0);
                             if tall {
+                                this.height_anim_gen += 1;
+                                this.display_panel_h = None;
                                 this.spawn_shrunk = true;
                                 window.resize(size(
                                     px(WINDOW_W + 2.0 * WINDOW_INSET),
@@ -1012,11 +1026,20 @@ impl LauncherView {
             return (HEADER_H + PILL_ROW_H, 0.0);
         }
         if self.emoji_grid_mode() {
-            // Grid: full pages of EMOJI_VISIBLE cells (or all
-            // hits when fewer), so height is stable while
-            // navigating inside the mode.
-            let cells = self.hits.len().min(EMOJI_VISIBLE).max(1);
+            // Fixed full-page height, shared with Clipboard
+            // mode below: pill modes never resize between each
+            // other, and filtering inside a mode stays put.
+            let cells = EMOJI_VISIBLE;
             let grid_rows = cells.div_ceil(EMOJI_COLS);
+            let rows_h = 8.0
+                + grid_rows as f32 * EMOJI_CELL
+                + (grid_rows - 1) as f32 * ROW_GAP;
+            return (HEADER_H + rows_h + PILL_ROW_H, rows_h);
+        }
+        if self.clip_list_mode() {
+            // Same fixed height as emoji mode (full grid page);
+            // entries stay top-aligned, empty space below.
+            let grid_rows = EMOJI_VISIBLE.div_ceil(EMOJI_COLS);
             let rows_h = 8.0
                 + grid_rows as f32 * EMOJI_CELL
                 + (grid_rows - 1) as f32 * ROW_GAP;
@@ -1062,8 +1085,52 @@ impl LauncherView {
         if (h - self.last_height).abs() < 0.5 {
             return;
         }
+        // Animate the resize over ~140ms instead of jumping:
+        // each frame steps the window and the displayed panel
+        // height (render reads display_panel_h), so mode
+        // switches and result changes morph smoothly. A newer
+        // target bumps the generation and cancels stale steps.
+        let from_h = self.last_height;
+        let from_panel = self
+            .display_panel_h
+            .unwrap_or(from_h - 2.0 * WINDOW_INSET);
         self.last_height = h;
-        window.resize(size(px(WINDOW_W + 2.0 * WINDOW_INSET), px(h)));
+        self.height_anim_gen += 1;
+        let anim_gen = self.height_anim_gen;
+        self.display_panel_h = Some(from_panel);
+        self.height_anim_task = Some(cx.spawn(async move |this, cx| {
+            for step in 1..=9u32 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let t = step as f32 / 9.0;
+                let e = 1.0 - (1.0 - t).powi(3);
+                let ok = this
+                    .update_in(cx, |this, window, cx| {
+                        if this.height_anim_gen != anim_gen {
+                            return;
+                        }
+                        let panel = from_panel + (panel_h - from_panel) * e;
+                        this.display_panel_h = Some(panel);
+                        this.last_height = from_h + (h - from_h) * e;
+                        window.resize(size(
+                            px(WINDOW_W + 2.0 * WINDOW_INSET),
+                            px(this.last_height),
+                        ));
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.height_anim_gen == anim_gen {
+                    this.display_panel_h = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Decode theme icons for the currently shown app hits, once each.
@@ -1595,6 +1662,11 @@ impl Render for LauncherView {
             );
 
         let (panel_h, rows_h) = self.layout_metrics(window, cx);
+        let (panel_h, rows_h) = if let Some(d) = self.display_panel_h {
+            (d, (d - HEADER_H - PILL_ROW_H).max(0.0))
+        } else {
+            (panel_h, rows_h)
+        };
         let mut panel = v_flex()
             .w(px(WINDOW_W))
             .h(px(panel_h))
