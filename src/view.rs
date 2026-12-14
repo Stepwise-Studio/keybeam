@@ -314,7 +314,7 @@ fn section_label(kind: &str) -> &'static str {
         "sys" => "Actions",
         "emoji" => "Emoji",
         "clip" => "Clipboard",
-        "folderpick" | "foldernav" => "Search folders",
+        "folderpick" | "foldernav" => "Select folders to search from",
         _ => "Web Search",
     }
 }
@@ -603,7 +603,7 @@ fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
     if hit.kind == "folderpick" {
         let mut checkbox = div()
             .size(px(20.0))
-            .rounded(px(6.0))
+            .rounded_full()
             .flex()
             .items_center()
             .justify_center()
@@ -1119,6 +1119,25 @@ impl LauncherView {
         cx.notify();
     }
 
+    /// Picker back: climb one directory level; at the
+    /// filesystem root, leave the picker for normal results.
+    /// Used by the header back arrow, Esc, and Left arrow.
+    fn folder_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.folder_dir.parent() {
+            Some(parent) => {
+                let parent = parent.to_path_buf();
+                self.open_folder_dir(parent, window, cx);
+            }
+            None => {
+                self.mode = Mode::Normal;
+                self.input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.rebuild(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
     fn rebuild(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let q = self.input.read(cx).value().to_string();
         self.hits = match self.mode {
@@ -1373,9 +1392,8 @@ impl LauncherView {
                     let p = p.clone();
                     self.open_folder_dir(p, window, cx);
                 }
-            } else if let Some(parent) = self.folder_dir.parent() {
-                let parent = parent.to_path_buf();
-                self.open_folder_dir(parent, window, cx);
+            } else {
+                self.folder_back(window, cx);
             }
             return;
         }
@@ -1686,7 +1704,33 @@ impl Render for LauncherView {
                         .h(px(SECTION_H))
                         .flex()
                         .items_center()
+                        .gap(px(2.0))
                         .px(px(12.0))
+                        .when(self.mode == Mode::Folders, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from("folder-back"))
+                                    .size(px(26.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.folder_back(window, cx);
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .text_color(Hsla { a: 0.85, ..hsla(0.0, 0.0, 1.0, 1.0) })
+                                            .child("\u{2190}"),
+                                    ),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .items_center()
@@ -1848,7 +1892,10 @@ impl Render for LauncherView {
                 }))
                 .child(tile(&hit, &self.icon_cache))
                 .child(text_col)
-                .when(hit.kind == "folderpick", |r| {
+                .when(
+                    hit.kind == "folderpick"
+                        && !matches!(&hit_click.act, Act::ToggleFolder(p) if p == &self.folder_dir),
+                    |r| {
                     // Chevron descends into this folder without
                     // toggling it; the row body still toggles.
                     let nav_path = match &hit_click.act {
@@ -1878,7 +1925,8 @@ impl Render for LauncherView {
                                     .child("\u{203a}"),
                             ),
                     )
-                });
+                    },
+                );
             let mut row = row;
             if hit.kind == "file" {
                 // Drag out to any app (browser upload fields,
@@ -2069,7 +2117,11 @@ impl Render for LauncherView {
             .key_context("Keybeam")
             .size_full()
             .on_action(cx.listener(|this, _: &CloseLauncher, window, cx| {
-                if this.mode != Mode::Normal {
+                if this.mode == Mode::Folders {
+                    // Esc climbs one picker level at a time;
+                    // folder_back exits at the filesystem root.
+                    this.folder_back(window, cx);
+                } else if this.mode != Mode::Normal {
                     // First Esc leaves the pill mode (clears the
                     // filter); a second Esc closes the panel.
                     this.mode = Mode::Normal;
