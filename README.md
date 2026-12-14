@@ -72,6 +72,19 @@ daemon creates or removes the centred, borderless GPUI window. The app and
 file index is built once on a worker thread at startup — drawing the list
 only reads memory.
 
+## Search folders
+
+By default Keybeam searches your home folder, ranking shallower files
+first so deep project and download trees do not flood the results. To
+search only specific places, list them in
+`~/.config/keybeam/folders.txt`, one folder per line (`#` comments
+allowed, `~/` expands to your home folder):
+
+```text
+~/Documents
+~/Projects
+```
+
 ## Pasting emoji and text
 
 Pressing Enter on an emoji, a calculator result, or a clipboard text

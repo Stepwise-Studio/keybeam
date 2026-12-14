@@ -27,6 +27,10 @@ pub struct FileEntry {
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
+    /// Depth below the search root (0 = directly in a root).
+    /// Ranking penalizes depth so shallow user files beat deep
+    /// nested matches (theme packs, installs, build trees).
+    pub depth: u32,
 }
 
 #[derive(Default)]
@@ -81,9 +85,52 @@ fn build_index() -> Index {
     apps.sort_by_key(|a| a.name.to_lowercase());
 
     let mut files = Vec::new();
-    walk_home(&home, 0, &mut files);
+    for root in search_roots(&home) {
+        walk_home(&root, 0, &mut files);
+    }
     Index { apps, files }
 }
+
+/// Search roots: the user's `folders.txt` when present and
+/// non-empty (one folder per line, `#` comments, `~/` expands
+/// to home), otherwise the home folder alone. Roots are walked
+/// independently, so depth is relative to the chosen root.
+fn search_roots(home: &Path) -> Vec<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|b| !b.as_os_str().is_empty())
+        .unwrap_or_else(|| home.join(".config"));
+    let cfg = base.join("keybeam").join("folders.txt");
+    if let Ok(text) = std::fs::read_to_string(&cfg) {
+        let roots = parse_search_roots(&text, home);
+        if !roots.is_empty() {
+            return roots;
+        }
+    }
+    vec![home.to_path_buf()]
+}
+
+fn parse_search_roots(text: &str, home: &Path) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            if line == "~" {
+                return Some(home.to_path_buf());
+            }
+            if let Some(rest) = line.strip_prefix("~/") {
+                return Some(home.join(rest));
+            }
+            let path = PathBuf::from(line);
+            Some(if path.is_absolute() { path } else { home.join(path) })
+        })
+        .collect()
+}
+
+/// Score points lost per directory level below the search root.
+const DEPTH_PENALTY: i32 = 40;
 
 fn walk_home(dir: &Path, depth: u32, out: &mut Vec<FileEntry>) {
     if out.len() > 60_000 || depth > 5 {
@@ -104,13 +151,13 @@ fn walk_home(dir: &Path, depth: u32, out: &mut Vec<FileEntry>) {
             if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
                 continue;
             }
-            out.push(FileEntry { name, path: path.clone(), is_dir: true });
+            out.push(FileEntry { name, path: path.clone(), is_dir: true, depth });
             walk_home(&path, depth + 1, out);
         } else if ft.is_file() {
             if name.starts_with('.') {
                 continue;
             }
-            out.push(FileEntry { name, path, is_dir: false });
+            out.push(FileEntry { name, path, is_dir: false, depth });
         }
     }
 }
@@ -1478,6 +1525,7 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
             if s > 0 {
                 s -= f.name.len() as i32 / 8;
             }
+            s -= f.depth as i32 * DEPTH_PENALTY;
             Some((s, i, ranges))
         })
         .collect();
@@ -1895,17 +1943,20 @@ mod tests {
                 name: "wallet-closed.svg".to_string(),
                 path: PathBuf::from(format!("/home/u/Downloads/{dir}/wallet-closed.svg")),
                 is_dir: false,
+                depth: 0,
             });
         }
         files.push(FileEntry {
             name: "wallet-closed.svg".to_string(),
             path: PathBuf::from("/home/u/wallet-closed.svg"),
             is_dir: false,
+            depth: 0,
         });
         files.push(FileEntry {
             name: "wallet-notes.txt".to_string(),
             path: PathBuf::from("/home/u/Documents/wallet-notes.txt"),
             is_dir: false,
+            depth: 0,
         });
         let idx = Index { apps: Vec::new(), files };
         let hits = build_hits("wallet", &idx);
@@ -2093,12 +2144,52 @@ mod tests {
     }
 
     #[test]
+    fn parse_search_roots_expands_tilde_skips_comments() {
+        let home = PathBuf::from("/home/tester");
+        let roots = parse_search_roots(
+            "# mine\n~/Documents\n\n/home/tester/Projects\nrelative-one\n",
+            &home,
+        );
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/home/tester/Documents"),
+                PathBuf::from("/home/tester/Projects"),
+                PathBuf::from("/home/tester/relative-one"),
+            ]
+        );
+        assert!(parse_search_roots("# only comments\n\n", &home).is_empty());
+    }
+
+    #[test]
+    fn shallow_file_beats_deep_same_name() {
+        let mut idx = Index::default();
+        idx.files.push(FileEntry {
+            name: "report.txt".into(),
+            path: PathBuf::from("/tmp/deep/a/b/c/report.txt"),
+            is_dir: false,
+            depth: 3,
+        });
+        idx.files.push(FileEntry {
+            name: "report.txt".into(),
+            path: PathBuf::from("/tmp/report.txt"),
+            is_dir: false,
+            depth: 0,
+        });
+        let hits = build_hits("report", &idx);
+        let files: Vec<_> = hits.iter().filter(|h| h.kind == "file").collect();
+        assert_eq!(files.len(), 1, "deduped by name");
+        assert_eq!(files[0].sub, "/tmp/report.txt", "shallowest wins");
+    }
+
+    #[test]
     fn numeric_query_leads_with_calculator() {
         let mut idx = Index::default();
         idx.files.push(FileEntry {
             name: "Screenshot 4-5 backup.png".into(),
             path: PathBuf::from("/tmp/Screenshot 4-5 backup.png"),
             is_dir: false,
+            depth: 0,
         });
         let hits = build_hits("4-5", &idx);
         assert_eq!(hits.first().map(|h| h.kind), Some("calc"));
@@ -2120,11 +2211,13 @@ mod tests {
             name: "notes.txt".into(),
             path: PathBuf::from("/tmp/notes.txt"),
             is_dir: false,
+            depth: 0,
         });
         idx.files.push(FileEntry {
             name: "projects".into(),
             path: PathBuf::from("/tmp/projects"),
             is_dir: true,
+            depth: 0,
         });
         for q in ["notes", "projects"] {
             let hits = build_hits(q, &idx);
