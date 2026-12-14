@@ -1482,10 +1482,11 @@ pub fn build_hits(query: &str, index: &Index) -> Vec<Hit> {
         return hits;
     }
 
+    // Bare answer row: title is "= <result>", no subtext.
     let calc_hit = calc(q).map(|r| {
         Hit::new(
-            r.clone(),
-            "Calculator — Enter copies the result".into(),
+            format!("= {r}"),
+            String::new(),
             "calc",
             Act::CopyText(r),
         )
@@ -2193,6 +2194,8 @@ mod tests {
         });
         let hits = build_hits("4-5", &idx);
         assert_eq!(hits.first().map(|h| h.kind), Some("calc"));
+        assert_eq!(hits[0].title, "= -1");
+        assert!(hits[0].sub.is_empty());
         assert!(hits.iter().any(|h| h.kind == "file"), "file still listed after calc");
         assert!(is_numeric_query("4-5"));
         assert!(is_numeric_query("(2+3) * 4"));

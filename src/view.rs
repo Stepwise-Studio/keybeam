@@ -515,6 +515,11 @@ impl Render for DragPreview {
 }
 
 fn tile(hit: &Hit, cache: &HashMap<PathBuf, Option<Arc<Image>>>) -> AnyElement {
+    // Calculator rows are bare "= answer" text: an empty spacer
+    // keeps the text column aligned with icon rows.
+    if hit.kind == "calc" {
+        return div().size(px(36.0)).flex_shrink_0().into_any_element();
+    }
     // Emoji hits render the glyph itself in the tile.
     if hit.kind == "emoji" {
         if let Act::CopyText(glyph) = &hit.act {
@@ -1094,6 +1099,8 @@ impl LauncherView {
                     labels.push("Emoji");
                     rows += 1;
                 }
+            } else if h.kind == "calc" {
+                rows += 1;
             } else {
                 labels.push(section_label(&h.kind));
                 rows += 1;
@@ -1473,7 +1480,7 @@ impl Render for LauncherView {
             let is_hover = self.hovered == Some(i);
             let hit = (*hit).clone();
             let label = section_label(&hit.kind);
-            if prev_label != Some(label) && !self.clip_list_mode() {
+            if prev_label != Some(label) && !self.clip_list_mode() && label != "Calculator" {
                 prev_label = Some(label);
                 rows = rows.child(
                     div()
