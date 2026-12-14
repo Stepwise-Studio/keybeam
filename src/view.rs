@@ -336,12 +336,27 @@ fn capture_clipboard_item(item: &ClipboardItem) {
 fn try_direct_paste(text: String) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
-        let _ = std::process::Command::new("wtype")
+        let null = std::process::Stdio::null();
+        // wtype (virtual-keyboard protocol, e.g. wlroots), then
+        // ydotool (uinput daemon, works on GNOME when running).
+        // Both absent/unsupported is fine: the clipboard copy
+        // already landed and remains the fallback.
+        let typed = std::process::Command::new("wtype")
             .args(["--", &text])
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
+            .stdout(null)
             .stderr(std::process::Stdio::null())
-            .status();
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !typed {
+            let _ = std::process::Command::new("ydotool")
+                .args(["type", "--", &text])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
     });
 }
 

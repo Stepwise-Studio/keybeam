@@ -27,6 +27,8 @@ including toggling dark mode — without leaving the keyboard.
 - **Your files, from the keyboard** — a home-folder index scanned once at startup, ready when you press the keys.
 - **Maths where you type** — `2+3*4`, `200*10%`, `sqrt(16)`. Enter copies the result.
 - **Web search in your browser** — any query goes to Google; `g `, `yt ` and `gh ` search Google, YouTube and GitHub.
+- **Clipboard history** — the last five copies (text, links, images and screenshots), captured when the panel opens.
+- **Emoji picker** — the full Unicode emoji set, with your most-used emoji floating to the first row.
 - **System actions in the same list** — type `dark` to toggle dark mode. Sleep, lock, restart, shut down, Wi-Fi and Bluetooth toggles, screenshot, terminal and Settings are there too.
 - **Instant repeat opens** — a small daemon stays resident with no window; Alt+Space shows and hides the panel it already owns.
 
@@ -70,6 +72,18 @@ daemon creates or removes the centred, borderless GPUI window. The app and
 file index is built once on a worker thread at startup — drawing the list
 only reads memory.
 
+## Pasting emoji and text
+
+Pressing Enter on an emoji, a calculator result, or a clipboard text
+entry copies it and then tries to paste it straight into the field you
+came from, using `wtype` or `ydotool` if either is available. The copy
+always happens first, so Ctrl+V works everywhere as the fallback.
+
+Plain GNOME/Mutter currently advertises no virtual-keyboard protocol,
+so direct paste cannot work there out of the box; there, install and
+run the `ydotool` daemon (it needs uinput access), or use a wlroots
+compositor with `wtype` installed.
+
 ## Privacy
 
 No account, no telemetry. The index lives in memory and the only runtime
@@ -78,9 +92,9 @@ when you pick one.
 
 ## Status
 
-Linux, for Ubuntu with GNOME on Wayland. Not yet included: clipboard
-history, unit and currency conversion, ranking by recent or frequent use,
-and an optional GNOME Shell extension for true backdrop blur.
+Linux, for Ubuntu with GNOME on Wayland. Not yet included: unit and
+currency conversion, ranking by recent or frequent use for apps, and an
+optional GNOME Shell extension for true backdrop blur.
 
 ## Licence
 
